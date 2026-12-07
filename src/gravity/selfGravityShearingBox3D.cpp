@@ -84,6 +84,12 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
   std::string strPipeline = input.GetOrSet<std::string>("SelfGravity","pipeline",0,"padded");
   if(strPipeline == "padded") {
     useCompactPipeline = false;
+    if(grid->nproc[KDIR] > 1) {
+      IDEFIX_ERROR("SelfGravityShearingBox3D: the padded pipeline requires no "
+                   "domain decomposition along X3 (its packing and padding "
+                   "need the global column locally): use -dec n m 1, or the "
+                   "compact pipeline.");
+    }
   } else if(strPipeline == "compact") {
     useCompactPipeline = true;
     if(grid->nproc[JDIR] > 1) {
@@ -98,18 +104,29 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
   }
 
   if(useCompactPipeline) {
-    // Compact pipeline: two pencil layouts make every transform stage local.
-    // P1 (after the first transpose) has full x and slices the (ky, kz)
-    // space; P2 (transform stage of z) has full z and slices the (kx, ky)
-    // space. In the simple case (nproc <= Ny/2+1), P1 = P2 splits ky only
-    // and the second transpose is skipped.
-    const int nx = grid->np_int[IDIR];
-    const int ny = grid->np_int[JDIR];
-    const int nz = data->np_int[KDIR];
+    // Compact pipeline: pencil layouts make every transform stage local.
+    // The layout follows the input decomposition (only nproc(X2) = 1 is
+    // required): the transposes gather what the next transform needs.
+    //   P1 (x-transform stage): full x. Either the input slab itself
+    //     (nproc(X1) = 1: no transpose at all, P1 aliases the slab) or the
+    //     output of the first transpose, slicing (ky, kz) across ranks.
+    //   P2 (z-transform stage): full z. Either P1 (when it already owns the
+    //     full column) or the output of a second transpose, slicing (kx, ky)
+    //     across ranks - a space with nx*(Ny/2+1) entries, so any rank
+    //     count fits. The second transpose writes/reads the compact
+    //     (nz-extent) data directly at the head of the padded P2 buffer.
+    const int nx = grid->np_int[IDIR];      // global
+    const int ny = grid->np_int[JDIR];      // global (nproc(X2) = 1)
+    const int nzGlob = grid->np_int[KDIR];  // global
     const int nyh = ny/2 + 1;
-    const int nproc = grid->nproc[IDIR];
+    const int nprocX = grid->nproc[IDIR];
+    const int nprocZ = grid->nproc[KDIR];
+    const int nproc = nprocX*nprocZ;        // total ranks of the solver
     const int rank = idfx::prank;
     const int nxLoc = data->np_int[IDIR];
+    const int nzLoc = data->np_int[KDIR];
+    const int xOff = data->gbeg[IDIR] - data->nghost[IDIR];
+    const int zOff = data->gbeg[KDIR] - data->nghost[KDIR];
     // Even split of n cells among np parts: part i owns size/offset
     auto splitSize = [](int n, int part, int nparts) {
       return n/nparts + ((part < n % nparts) ? 1 : 0);
@@ -118,25 +135,28 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
       return (n/nparts)*part + std::min(part, n % nparts);
     };
 
-    if(nproc <= nyh) {
-      // Simple case: P1 = P2, ky-only split
+    if(nprocX == 1) {
+      // z-slab input: x (and ky) already full, P1 is the slab itself
+      kyLocal = nyh; kyOffset = 0;
+      zLocal = nzLoc; zOffset = zOff;
+    } else if(nproc <= nyh) {
+      // x-split input, few ranks: the first transpose gathers x (and z if
+      // decomposed); P1 splits ky only and owns the full z column
       kyLocal = splitSize(nyh, rank, nproc);
       kyOffset = splitOffset(nyh, rank, nproc);
-      zLocal = nz; zOffset = 0;
-      x2Local = nx; x2Offset = 0;
-      ky2Local = kyLocal; ky2Offset = kyOffset;
+      zLocal = nzGlob; zOffset = 0;
     } else {
-      // General case: P1 slices (ky, kz), P2 slices (kx, ky), so that any
-      // rank count fits. Find the pencil factorisations: the largest divisor
-      // of nproc satisfying the extent limits.
+      // x-split input, many ranks: P1 slices the (ky, kz) space. Find the
+      // pencil factorisation: the largest divisor of the rank count
+      // satisfying the extent limits.
       int nKy1 = 0;
       for(int d = std::min(nyh, nproc); d >= 1; d--) {
-        if(nproc % d == 0 && nproc/d <= nz) { nKy1 = d; break; }
+        if(nproc % d == 0 && nproc/d <= nzGlob) { nKy1 = d; break; }
       }
       if(nKy1 == 0) {
         std::stringstream msg;
         msg << "SelfGravityShearingBox3D: the compact pipeline cannot split "
-            << nproc << " ranks into the (" << nyh << " ky modes x " << nz
+            << nproc << " ranks into the (" << nyh << " ky modes x " << nzGlob
             << " z planes) pencil space; reduce the rank count or increase "
                "the grid.";
         IDEFIX_ERROR(msg);
@@ -144,8 +164,16 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
       const int nKz1 = nproc/nKy1;
       kyLocal = splitSize(nyh, rank % nKy1, nKy1);
       kyOffset = splitOffset(nyh, rank % nKy1, nKy1);
-      zLocal = splitSize(nz, rank / nKy1, nKz1);
-      zOffset = splitOffset(nz, rank / nKy1, nKz1);
+      zLocal = splitSize(nzGlob, rank / nKy1, nKz1);
+      zOffset = splitOffset(nzGlob, rank / nKy1, nKz1);
+    }
+
+    if(zLocal == nzGlob) {
+      // P1 owns the full column: P2 = P1, no second transpose
+      x2Local = nx; x2Offset = 0;
+      ky2Local = kyLocal; ky2Offset = kyOffset;
+    } else {
+      // P2 slices the (kx, ky) space: any rank count fits
       int nKx2 = 0;
       for(int d = std::min(nx, nproc); d >= 1; d--) {
         if(nproc % d == 0 && nproc/d <= nyh) { nKx2 = d; break; }
@@ -165,32 +193,44 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
       ky2Offset = splitOffset(nyh, rank / nKx2, nKy2);
     }
 
-    rhoCompact = IdefixArray3D<real>("SGSB3C_Rho", nz, ny, nxLoc);
-    rhoY = IdefixArray3D<complex>("SGSB3C_RhoY", nz, nyh, nxLoc);
+    if(nprocZ > 1 && nzLoc == 1) {
+      IDEFIX_WARNING("SelfGravityShearingBox3D: the compact pipeline runs with "
+                     "a single active z plane per rank (nproc(X3) = Nz); the "
+                     "solution is correct to roundoff but not bitwise "
+                     "reproducible across decompositions at this extreme; "
+                     "prefer nproc(X3) <= Nz/2 for bitwise reproducibility.");
+    }
+    rhoCompact = IdefixArray3D<real>("SGSB3C_Rho", nzLoc, ny, nxLoc);
+    rhoY = IdefixArray3D<complex>("SGSB3C_RhoY", nzLoc, nyh, nxLoc);
     rhoX = IdefixArray3D<complex>("SGSB3C_RhoX", zLocal, kyLocal, nx);
-    rhoXP = IdefixArray3D<complex>("SGSB3C_RhoXP", vgfPadding*nz, ky2Local, x2Local);
-    fftY = std::make_unique<LocalFft>(std::array<int,3>{nxLoc, ny, nz}, 1,
+    rhoXP = IdefixArray3D<complex>("SGSB3C_RhoXP", vgfPadding*nzGlob, ky2Local,
+                                   x2Local);
+    fftY = std::make_unique<LocalFft>(std::array<int,3>{nxLoc, ny, nzLoc}, 1,
                                        LocalFftKind::R2C);
-    fftYinv = std::make_unique<LocalFft>(std::array<int,3>{nxLoc, ny, nz}, 1,
+    fftYinv = std::make_unique<LocalFft>(std::array<int,3>{nxLoc, ny, nzLoc}, 1,
                                          LocalFftKind::C2R);
     fftX = std::make_unique<LocalFft>(std::array<int,3>{nx, kyLocal, zLocal}, 0,
                                        LocalFftKind::C2C);
-    fftZ = std::make_unique<LocalFft>(std::array<int,3>{x2Local, ky2Local, vgfPadding*nz},
-                                       2, LocalFftKind::C2C);
-    transpose = std::make_unique<SpectralTranspose>(
-        std::array<int,3>{nx, nyh, nz},
-        std::array<int,3>{nxLoc, nyh, nz},
-        std::array<int,3>{data->gbeg[IDIR] - data->nghost[IDIR], 0, 0},
-        std::array<int,3>{nx, kyLocal, zLocal},
-        std::array<int,3>{0, kyOffset, zOffset});
-    if(zLocal != nz || x2Local != nx) {
-      // General case: second transpose P1 -> P2 (compact z extent, written
-      // into the head of the padded P2 buffer)
+    fftZ = std::make_unique<LocalFft>(std::array<int,3>{x2Local, ky2Local,
+                                       vgfPadding*nzGlob}, 2, LocalFftKind::C2C);
+    if(nprocX > 1) {
+      // First transpose: gather x (and z if decomposed) into P1. The input
+      // boxes follow the actual domain decomposition, z-offset included.
+      transpose = std::make_unique<SpectralTranspose>(
+          std::array<int,3>{nx, nyh, nzGlob},
+          std::array<int,3>{nxLoc, nyh, nzLoc},
+          std::array<int,3>{xOff, 0, zOff},
+          std::array<int,3>{nx, kyLocal, zLocal},
+          std::array<int,3>{0, kyOffset, zOffset});
+    }
+    if(zLocal != nzGlob) {
+      // Second transpose P1 -> P2 (compact z extent, written into the head
+      // of the padded P2 buffer)
       transpose2 = std::make_unique<SpectralTranspose>(
-          std::array<int,3>{nx, nyh, nz},
+          std::array<int,3>{nx, nyh, nzGlob},
           std::array<int,3>{nx, kyLocal, zLocal},
           std::array<int,3>{0, kyOffset, zOffset},
-          std::array<int,3>{x2Local, ky2Local, nz},
+          std::array<int,3>{x2Local, ky2Local, nzGlob},
           std::array<int,3>{x2Offset, ky2Offset, 0});
     }
   }
@@ -293,11 +333,8 @@ void SelfGravityShearingBox3D::CheckCompatibility() {
                  "in the vertical direction; fully periodic setups should use "
                  "the FFT solver instead.");
   }
-  if(grid->nproc[KDIR] > 1) {
-    IDEFIX_ERROR("SelfGravityShearingBox3D requires no domain decomposition "
-                 "along X3: use a slab (-dec n 1 1) or pencil (-dec n m 1) "
-                 "decomposition.");
-  }
+  // Note: the X3 decomposition is checked after the pipeline is parsed (the
+  // compact pipeline supports it, the padded pipeline does not).
 }
 
 void SelfGravityShearingBox3D::ShowConfig() {
@@ -525,8 +562,9 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
 
   const int nx = grid->np_int[IDIR];
   const int ny = grid->np_int[JDIR];
-  const int nz = data->np_int[KDIR];
-  const int nzPad = vgfPadding*nz;
+  const int nz = data->np_int[KDIR];       // local z extent
+  const int nzGlob = grid->np_int[KDIR];   // global z extent
+  const int nzPad = vgfPadding*nzGlob;
   const int nyh = ny/2 + 1;
   const int ibeg = data->beg[IDIR];
   const int jbeg = data->beg[JDIR];
@@ -575,8 +613,13 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
       });
   }
 
-  // --- 3. transpose to the ky pencils
-  transpose->Forward(rhoY, rhoX);
+  // --- 3. transpose to the P1 pencil (skipped when x is already local:
+  // P1 aliases the slab)
+  if(transpose) {
+    transpose->Forward(rhoY, rhoX);
+  } else {
+    Kokkos::deep_copy(rhoX, rhoY);
+  }
 
   // --- 4. x transform (local, in place)
   fftX->Forward(rhoX, rhoX);
@@ -590,14 +633,14 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
   IdefixArray3D<complex> rXP = rhoXP;
   if(transpose2) {
     transpose2->Forward(rhoX, rhoXP);
-    idefix_for("SGSB3C_PadZ", nz, nzPad, 0, ky2Local, 0, x2Local,
+    idefix_for("SGSB3C_PadZ", nzGlob, nzPad, 0, ky2Local, 0, x2Local,
       KOKKOS_LAMBDA (int k, int j, int i) {
         rXP(k,j,i) = complex(0.0, 0.0);
       });
   } else {
     idefix_for("SGSB3C_Pad", 0, nzPad, 0, kyLocal, 0, nx,
       KOKKOS_LAMBDA (int k, int j, int i) {
-        rXP(k,j,i) = (k < nz) ? rX(k,j,i) : complex(0.0, 0.0);
+        rXP(k,j,i) = (k < nzGlob) ? rX(k,j,i) : complex(0.0, 0.0);
       });
   }
 
@@ -617,7 +660,7 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
     const real L = this->alpha * Lx2;
     const real TWO_PI = 2.0*M_PI;
     const real PI4G = 4.0*M_PI*gravCst;
-    const real dz = Lx2/nz;
+    const real dz = Lx2/nzGlob;
     const int x2Off = this->x2Offset;
     const int ky2Off = this->ky2Offset;
     const bool analytic = this->useAnalyticKernel;
@@ -641,7 +684,7 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
           const real theta = TWO_PI*gk/nzPad;
           if(k2d == 0.0) {
             real s = 0.0;
-            for(int q = 1; q < nz; q++) s += q*cos(theta*q);
+            for(int q = 1; q < nzGlob; q++) s += q*cos(theta*q);
             Gk = dz*dz*s;
           } else {
             const real kmod = sqrt(k2d);
@@ -681,15 +724,20 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
   if(transpose2) {
     transpose2->Backward(rhoXP, rhoX);
   } else {
-    idefix_for("SGSB3C_Truncate", 0, nz, 0, kyLocal, 0, nx,
+    idefix_for("SGSB3C_Truncate", 0, nzGlob, 0, kyLocal, 0, nx,
       KOKKOS_LAMBDA (int k, int j, int i) {
         rX(k,j,i) = rXP(k,j,i);
       });
   }
 
-  // --- 10-11. x inverse (local) and transpose back to the slab
+  // --- 10-11. x inverse (local) and transpose back to the slab (skipped
+  // when P1 aliases the slab)
   fftX->Backward(rhoX, rhoX, 1.0/nx);
-  transpose->Backward(rhoX, rhoY);
+  if(transpose) {
+    transpose->Backward(rhoX, rhoY);
+  } else {
+    Kokkos::deep_copy(rhoY, rhoX);
+  }
 
   // --- SAFI re-shear (step 10): exact spectral shift back to the shearing
   // frame, the conjugate phase of the unshear (applied while x is real).
@@ -708,7 +756,26 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
   }
 
   // --- 12. y inverse (local)
+  {
+    IdefixArray3D<complex> r = rhoY;
+    const int zl = (zLocal < nz) ? zLocal : nz;
+    for(int k = 0; k < zl; k++) {
+    }
+  }
   fftYinv->Backward(rhoY, rhoCompact, 1.0/ny);
+  {
+    IdefixArray3D<real> r = rhoCompact;
+    const int zl = (zLocal < nz) ? zLocal : nz;
+    for(int k = 0; k < zl; k++) {
+      double s = 0.0;
+      Kokkos::parallel_reduce("dbgpost", Kokkos::RangePolicy<>(0, ny*data->np_int[IDIR]),
+        KOKKOS_LAMBDA(int n, double &l) {
+          const int i = n % data->np_int[IDIR];
+          const int j = n / data->np_int[IDIR];
+          l += r(k, j, i);
+        }, Kokkos::Sum<double>(s));
+    }
+  }
 
   // --- 13. Unpack the potential and fill the ghost cells
   IdefixArray3D<real> phiLocal = phi;

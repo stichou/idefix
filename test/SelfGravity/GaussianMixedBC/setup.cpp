@@ -15,6 +15,8 @@
 
 #include "setup.hpp"
 
+#include "selfGravityShearingBox3D.hpp"
+
 // 3D benchmark with mixed boundary conditions for the VGF-HybridBC solver
 // (Rendon Restrepo & Gressel 2026, Sect. 3.2):
 //   rho(x,y,z) = rho0 + A cos(kx x) cos(ky y) exp(-0.5 (z/H)^2)
@@ -25,7 +27,15 @@
 // truncated-slab solution a_z = -4 pi G rho0 z.
 
 // Default constructor
+// Output the self-gravity potential as a user-defined variable (diagnostics)
+void ComputeUserVars(DataBlock &data, UserDefVariablesContainer &variables) {
+  SelfGravityShearingBox3D *sg = static_cast<SelfGravityShearingBox3D*>(
+      data.gravity->selfGravity.get());
+  Kokkos::deep_copy(variables["phiSG"], sg->GetPhi());
+}
+
 Setup::Setup(Input &input, Grid &grid, DataBlock &data, Output &output) {
+  output.EnrollUserDefVariables(&ComputeUserVars);
 }
 
 // Initialisation routine

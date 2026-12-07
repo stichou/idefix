@@ -41,6 +41,9 @@ class SelfGravityShearingBox3D final : public SelfGravity {
   void EnforceShearingBoxPhi(real t, int dir, BoundarySide side, IdefixArray3D<real> &);
   void ExtrapolateVerticalGhost(IdefixArray3D<real> &);
 
+  // Self-gravity potential with ghost cells (for diagnostics)
+  IdefixArray3D<real> GetPhi() { return phi; }
+
  private:
   void CheckCompatibility();
   void SetBoundaries(IdefixArray3D<real> &);
