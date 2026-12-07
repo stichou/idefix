@@ -360,6 +360,15 @@ void SelfGravityShearingBox3D::EnforcePeriodic(int dir, BoundarySide side,
 void SelfGravityShearingBox3D::ExtrapolateVerticalGhost(IdefixArray3D<real> &arr) {
   idfx::pushRegion("SelfGravityShearingBox3D::ExtrapolateVerticalGhost");
 
+  // The linear extrapolation implements the vacuum (free-space) vertical
+  // boundary condition of the VGF closure, which only applies at the GLOBAL
+  // top/bottom of the domain. MPI-internal z boundaries are continuous:
+  // their ghosts are filled by the exchange in SetBoundaries, and must NOT
+  // be extrapolated. With nproc(X3) == 1 both flags are always set and the
+  // behaviour is identical to the historical unconditional extrapolation.
+  const bool extrapolateDown = (data->lbound[KDIR] != internal);
+  const bool extrapolateUp = (data->rbound[KDIR] != internal);
+
   IdefixArray3D<real> localVar = arr;
   const int kbeg = data->beg[KDIR];
   const int kend = data->end[KDIR] - 1;
@@ -367,11 +376,17 @@ void SelfGravityShearingBox3D::ExtrapolateVerticalGhost(IdefixArray3D<real> &arr
 
   idefix_for("SGSB3D_VerticalGhost", 0, data->np_tot[JDIR], 0, data->np_tot[IDIR],
       KOKKOS_LAMBDA (int j, int i) {
-        const real gradDown = localVar(kbeg+1,j,i) - localVar(kbeg,j,i);
-        const real gradUp = localVar(kend,j,i) - localVar(kend-1,j,i);
-        for(int m = 1; m <= kghost; m++) {
-          localVar(kbeg-m,j,i) = localVar(kbeg,j,i) - m*gradDown;
-          localVar(kend+m,j,i) = localVar(kend,j,i) + m*gradUp;
+        if(extrapolateDown) {
+          const real gradDown = localVar(kbeg+1,j,i) - localVar(kbeg,j,i);
+          for(int m = 1; m <= kghost; m++) {
+            localVar(kbeg-m,j,i) = localVar(kbeg,j,i) - m*gradDown;
+          }
+        }
+        if(extrapolateUp) {
+          const real gradUp = localVar(kend,j,i) - localVar(kend-1,j,i);
+          for(int m = 1; m <= kghost; m++) {
+            localVar(kend+m,j,i) = localVar(kend,j,i) + m*gradUp;
+          }
         }
       });
   idfx::popRegion();
@@ -463,6 +478,18 @@ void SelfGravityShearingBox3D::SetBoundaries(IdefixArray3D<real> &arr) {
       EnforcePeriodic(dir, right, arr);
     }
   }
+
+  // Vertical direction: exchange the ghosts between z-neighbours first
+  // (MPI-internal boundaries are continuous: the neighbour's active cells,
+  // not an extrapolation, must fill the ghosts), then extrapolate to the
+  // vacuum far-field at the global box edges only (ExtrapolateVerticalGhost
+  // is side-conditional). Same ordering as the in-plane boundaries above:
+  // exchange first, boundary condition at the domain edges last.
+  #ifdef WITH_MPI
+  if(data->mygrid->nproc[KDIR] > 1) {
+    this->mpi.ExchangeX3(arr4D);
+  }
+  #endif
 
   ExtrapolateVerticalGhost(arr);
 
