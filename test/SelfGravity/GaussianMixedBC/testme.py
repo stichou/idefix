@@ -39,6 +39,13 @@ def testMe(test):
         test.run(inputFile=ini)
         test.standardTest()
 
+    # z-decomposed compact pipeline variant (nproc(X3) = 2): exercises the
+    # z-slab pencil layouts of the compact solver, including the MPI
+    # exchange of the potential along X3
+    test.dec = [1, 1, 2]
+    test.run(inputFile="idefix-zdec.ini")
+    test.standardTest()
+
 
 test = tst.idfxTest(__file__)
 
