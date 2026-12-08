@@ -41,9 +41,11 @@ namespace {
 // grid): the oscillatory nature of the kernel and the aperiodic convolution
 // in z demand quadrupling the vertical domain.
 constexpr int VGF_PADDING_SPECTRAL = 4;
-// Padding of the analytic-kernel variant: the closed-form real-space Green's
-// function is compactly supported in |z| < alpha*Lz, and only lags
-// |z| <= Lz-dz occur in the convolution, so the doubled grid is exact.
+// Padding of the compact (analytic) method: the doubled grid hosts the
+// mirror-packed free-space kernel samples, whose cyclic convolution with
+// the padded density is the midpoint quadrature of the box-restricted
+// integral - raised to 4th order by the kink and Euler-Maclaurin
+// corrections (see validateVerticalSolver.py).
 constexpr int VGF_PADDING_ANALYTIC = 2;
 }  // namespace
 
@@ -73,6 +75,14 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
   // The [SelfGravity] kernel option must be consistent with the pipeline
   // ("spectral" with "padded", "analytic" with "compact"); it is kept as an
   // explicit cross-check rather than silently overridden.
+  //
+  // Note: a drop-in alternative for the compact pipeline exists (same
+  // pipeline, same 2Nz cost): replacing the analytic kernel table by the
+  // folded exact weights (eq. 14, sampled on the 4Nz grid and folded onto
+  // the 2Nz grid) gives a machine-exact solve of the discrete problem on
+  // vacuum profiles, but stagnates at 2nd order on truncated ones - the
+  // regime where the corrected analytic method wins. Not implemented; see
+  // validateVerticalSolver.py (variant d2).
   std::string strPipeline = input.GetOrSet<std::string>("SelfGravity","pipeline",0,"padded");
   std::string strKernel = input.GetOrSet<std::string>("SelfGravity","kernel",0,
       (strPipeline == "compact") ? "analytic" : "spectral");
@@ -699,7 +709,6 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
     const real Lx1 = grid->xend[JDIR]-grid->xbeg[JDIR];
     const real Lx2 = grid->xend[KDIR]-grid->xbeg[KDIR];
     const real gravCst = data->gravity->gravCst;
-    const real L = this->alpha * Lx2;
     const real TWO_PI = 2.0*M_PI;
     const real PI4G = 4.0*M_PI*gravCst;
     const real dz = Lx2/nzGlob;
