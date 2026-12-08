@@ -85,16 +85,18 @@ class SelfGravityShearingBox3D final : public SelfGravity {
   // function, compactly supported in |z| < alpha*Lz), the cyclic convolution
   // on the doubled grid (2) is exact, since only lags |z| <= Lz-dz occur.
   int vgfPadding{4};
-  bool useAnalyticKernel{false};
 
-  // FFT pipeline of the solver:
-  // - "padded": the historical pipeline, one distributed r2c/c2r transform
-  //   of the vertically padded grid (z-first ordering).
-  // - "compact": the SAFI pipeline, operating on the unpadded grid: local
-  //   y-r2c, exact spectral unshear (SAFI phase), x transform after a single
-  //   compact pencil transpose, local z transform on the padded columns, and
-  //   the symmetric backward chain. All transform stages are local; the only
-  //   communication is the transpose of the compact (unpadded) array.
+  // FFT pipeline of the solver - it selects the method entirely:
+  // - "padded": the historical method - one distributed r2c/c2r transform
+  //   of the quadrupled (4Nz) grid with the spectral kernel (eq. 14 of
+  //   Rendon Restrepo & Gressel 2026, the exact weights of the discrete
+  //   problem).
+  // - "compact": the SAFI method - local transforms on the unpadded grid
+  //   with pencil transposes (the only communication), SAFI phases for the
+  //   shear, and the analytic kernel on the doubled (2Nz) grid: midpoint
+  //   quadrature of the free-space kernel raised to 4th order by the kink
+  //   and Euler-Maclaurin corrections. The [SelfGravity] kernel option is
+  //   kept as an explicit cross-check of the pairing.
   bool useCompactPipeline{false};
 
   // Packed local active arrays (no ghost cells) following the input box layout.

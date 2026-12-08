@@ -54,59 +54,66 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
   sbS = data->hydro->sbS;
   CheckCompatibility();
 
-  // Two equivalent formulations of the VGF-HybridBC Green's function:
-  // - "spectral": eq. 14 of Rendon Restrepo & Gressel 2026, sampled at the
-  //   discrete kz modes of the quadrupled grid (historical behaviour).
-  // - "analytic": the free-space kernel
+  // Two methods, selected by the pipeline:
+  // - "padded" (historical): one distributed transform of the quadrupled
+  //   (4Nz) grid, kernel = eq. 14 of Rendon Restrepo & Gressel 2026 sampled
+  //   at the discrete kz modes (exact weights of the discrete problem).
+  // - "compact" (SAFI): local transforms on the unpadded grid with pencil
+  //   transposes, kernel = the free-space kernel
   //     g_k(z) = -exp(-k|z|)/(2k)   (k > 0),   g_0(z) = |z|/2,
-  //   sampled on the doubled (2Nz) grid and applied in Fourier space through
-  //   its exact closed-form z-DFT (see SolvePoisson). This computes the
-  //   composite midpoint rule for the box-restricted integral
-  //   4 pi G int_a^b g_k(z-z') rho(z') dz' - accurate to 2nd order on its
-  //   own. Two corrections raise it to clean 4th order (see
-  //   test/SelfGravity/validateVerticalSolver.py):
-  //   - the kink correction +h_z^2/12 * 4 pi G * rho (the slope kink of g_k
-  //     at d = 0; mode-independent, applied once in real space);
-  //   - the Euler-Maclaurin boundary correction h_z^2/24 * 4 pi G *
-  //     [f'(b) - f'(a)] with f = g_k*rho, per mode, from inside-the-box
-  //     3-cell quadratic edge stencils.
-  std::string strKernel = input.GetOrSet<std::string>("SelfGravity","kernel",0,"spectral");
-  if(strKernel == "spectral") {
-    useAnalyticKernel = false;
-    vgfPadding = VGF_PADDING_SPECTRAL;
-  } else if(strKernel == "analytic") {
-    useAnalyticKernel = true;
-    vgfPadding = VGF_PADDING_ANALYTIC;
-  } else {
+  //   applied on the doubled (2Nz) grid through its exact closed-form z-DFT
+  //   (see SolvePoisson). This computes the composite midpoint rule for the
+  //   box-restricted integral 4 pi G int_a^b g_k(z-z') rho(z') dz' - 2nd
+  //   order on its own; the kink correction (+h_z^2/12 * 4 pi G * rho, the
+  //   slope kink of g_k at d = 0, mode-independent, applied once in real
+  //   space) and the Euler-Maclaurin boundary correction (+h_z^2/24 *
+  //   4 pi G * [f'(b) - f'(a)] per mode, from inside-the-box 3-cell
+  //   quadratic edge stencils) raise it to clean 4th order (see
+  //   test/SelfGravity/validateVerticalSolver.py).
+  // The [SelfGravity] kernel option must be consistent with the pipeline
+  // ("spectral" with "padded", "analytic" with "compact"); it is kept as an
+  // explicit cross-check rather than silently overridden.
+  std::string strPipeline = input.GetOrSet<std::string>("SelfGravity","pipeline",0,"padded");
+  std::string strKernel = input.GetOrSet<std::string>("SelfGravity","kernel",0,
+      (strPipeline == "compact") ? "analytic" : "spectral");
+  if(strPipeline != "padded" && strPipeline != "compact") {
+    std::stringstream msg;
+    msg << "SelfGravityShearingBox3D: unknown [SelfGravity] pipeline \"" << strPipeline
+        << "\". Use \"padded\" or \"compact\".";
+    IDEFIX_ERROR(msg);
+  }
+  useCompactPipeline = (strPipeline == "compact");
+  if(strKernel != "spectral" && strKernel != "analytic") {
     std::stringstream msg;
     msg << "SelfGravityShearingBox3D: unknown [SelfGravity] kernel \"" << strKernel
         << "\". Use \"spectral\" or \"analytic\".";
     IDEFIX_ERROR(msg);
   }
-
-  // FFT pipeline: "padded" (historical, one distributed transform of the
-  // vertically padded grid) or "compact" (SAFI pipeline on the unpadded
-  // grid, with a single compact pencil transpose; all FFT stages local).
-  std::string strPipeline = input.GetOrSet<std::string>("SelfGravity","pipeline",0,"padded");
-  if(strPipeline == "padded") {
-    useCompactPipeline = false;
+  if(useCompactPipeline && strKernel != "analytic") {
+    IDEFIX_ERROR("SelfGravityShearingBox3D: the compact pipeline uses the "
+                 "analytic kernel (2Nz grid, kink + EM corrected midpoint "
+                 "quadrature); set [SelfGravity] kernel = analytic, or use "
+                 "the padded pipeline for the spectral kernel.");
+  }
+  if(!useCompactPipeline && strKernel != "spectral") {
+    IDEFIX_ERROR("SelfGravityShearingBox3D: the analytic kernel requires the "
+                 "compact pipeline (its packing lives on the unpadded "
+                 "grid); set [SelfGravity] pipeline = compact, or use the "
+                 "spectral kernel with the padded pipeline.");
+  }
+  vgfPadding = useCompactPipeline ? VGF_PADDING_ANALYTIC : VGF_PADDING_SPECTRAL;
+  if(useCompactPipeline) {
+    if(grid->nproc[JDIR] > 1) {
+      IDEFIX_ERROR("SelfGravityShearingBox3D: the compact pipeline requires no domain "
+                   "decomposition along X2: use -dec n 1 1.");
+    }
+  } else {
     if(grid->nproc[KDIR] > 1) {
       IDEFIX_ERROR("SelfGravityShearingBox3D: the padded pipeline requires no "
                    "domain decomposition along X3 (its packing and padding "
                    "need the global column locally): use -dec n m 1, or the "
                    "compact pipeline.");
     }
-  } else if(strPipeline == "compact") {
-    useCompactPipeline = true;
-    if(grid->nproc[JDIR] > 1) {
-      IDEFIX_ERROR("SelfGravityShearingBox3D: the compact pipeline requires no domain "
-                   "decomposition along X2: use -dec n 1 1.");
-    }
-  } else {
-    std::stringstream msg;
-    msg << "SelfGravityShearingBox3D: unknown [SelfGravity] pipeline \"" << strPipeline
-        << "\". Use \"padded\" or \"compact\".";
-    IDEFIX_ERROR(msg);
   }
 
   if(useCompactPipeline) {
@@ -345,11 +352,16 @@ void SelfGravityShearingBox3D::CheckCompatibility() {
 }
 
 void SelfGravityShearingBox3D::ShowConfig() {
-  idfx::cout << "SelfGravityShearingBox3D: Using the VGF-HybridBC spectral solver "
-             << "(vacuum vertical BCs, vertical padding x"
-             << vgfPadding << ", alpha = " << alpha << ", kernel = "
-             << (useAnalyticKernel ? "analytic" : "spectral")
-             << (useCompactPipeline ? ", pipeline = compact" : "") << ")." << std::endl;
+  idfx::cout << "SelfGravityShearingBox3D: Using the VGF-HybridBC solver "
+             << "(vacuum vertical BCs";
+  if(useCompactPipeline) {
+    idfx::cout << ", compact pipeline: SAFI phases, local transforms, "
+               << "analytic kernel on the 2Nz grid (kink + EM corrected, "
+               << "4th order)" << std::endl;
+  } else {
+    idfx::cout << ", padded pipeline: spectral kernel on the 4Nz grid, "
+               << "alpha = " << alpha << ")" << std::endl;
+  }
   if(skipSelfGravity > 1) {
     idfx::cout << "SelfGravityShearingBox3D: self-gravity field will be updated every "
                << skipSelfGravity << " cycles." << std::endl;
@@ -653,9 +665,9 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
 
   // --- 5b. Euler-Maclaurin boundary correction, part 1: per-mode
   // inside-the-box quadratic edge fits of the mode amplitude, from the
-  // compact planes of the padded pencil (analytic kernel only). The pencil
-  // owns the full z column, so the fits are decomposition-invariant.
-  if(useAnalyticKernel) {
+  // compact planes of the padded pencil. The pencil owns the full z column,
+  // so the fits are decomposition-invariant.
+  {
     IdefixArray3D<complex> rXP2 = rhoXP;
     IdefixArray3D<complex> ed = emEdge;
     const real hz = (grid->xend[KDIR]-grid->xbeg[KDIR])/nzGlob;
@@ -693,7 +705,6 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
     const real dz = Lx2/nzGlob;
     const int x2Off = this->x2Offset;
     const int ky2Off = this->ky2Offset;
-    const bool analytic = this->useAnalyticKernel;
     idefix_for("SGSB3C_Kernel", 0, nzPad, 0, ky2Local, 0, x2Local,
       KOKKOS_LAMBDA (int k, int j, int i) {
         // Global mode numbers: signed kx, non-negative ky, signed kz
@@ -707,39 +718,28 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
         const real kx = TWO_PI*ni/Lx0 - ddy*ky;
         const real k2d = kx*kx + ky*ky;
 
+        // Closed-form z-DFT of the mirror-packed free-space kernel samples
+        // (the raw midpoint convolution; see Init for the corrections):
+        //   k2[q] = dz*g_k(q*dz) for q = 0..Nz-1, k2[2Nz-q] = k2[q],
+        // even in the signed kz mode. For k > 0 the samples are geometric
+        // in q and the cosine transform sums in closed form.
+        const real theta = TWO_PI*gk/nzPad;
         real Gk = 0.0;
-        if(analytic) {
-          // Closed-form z-DFT of the packed real-space kernel (see the
-          // padded pipeline for the derivation); even in the signed kz mode.
-          const real theta = TWO_PI*gk/nzPad;
-          if(k2d == 0.0) {
-            real s = 0.0;
-            for(int q = 1; q < nzGlob; q++) s += q*cos(theta*q);
-            Gk = dz*dz*s;
-          } else {
-            const real kmod = sqrt(k2d);
-            const real w = exp(-kmod*dz);
-            const real cq = w*cos(theta);
-            const real sq = w*sin(theta);
-            const real wN = exp(-kmod*Lx2)*((gk % 2 == 0) ? 1.0 : -1.0);
-            const real numRe = cq - wN;
-            const real denRe = 1.0 - cq;
-            const real den = denRe*denRe + sq*sq;
-            const real Sre = (numRe*denRe - sq*sq)/den;
-            Gk = -dz/(2.0*kmod)*(1.0 + 2.0*Sre);
-          }
+        if(k2d == 0.0) {
+          real s = 0.0;
+          for(int q = 1; q < nzGlob; q++) s += q*cos(theta*q);
+          Gk = dz*dz*s;
         } else {
-          // Eq. 14 of Rendon Restrepo & Gressel 2026, with L = alpha Lz
-          const real kz = TWO_PI*gk/(vgfPadding*Lx2);
-          if(k2d == 0.0 && kz == 0.0) {
-            Gk = 0.5*L*L;
-          } else if(k2d == 0.0) {
-            Gk = (kz*L*sin(kz*L) + cos(kz*L) - 1.0)/(kz*kz);
-          } else {
-            const real kmod = sqrt(k2d);
-            Gk = -(exp(-kmod*L)*((kz/kmod)*sin(kz*L) - cos(kz*L)) + 1.0)
-                 /(k2d + kz*kz);
-          }
+          const real kmod = sqrt(k2d);
+          const real w = exp(-kmod*dz);
+          const real cq = w*cos(theta);
+          const real sq = w*sin(theta);
+          const real wN = exp(-kmod*Lx2)*((gk % 2 == 0) ? 1.0 : -1.0);
+          const real numRe = cq - wN;
+          const real denRe = 1.0 - cq;
+          const real den = denRe*denRe + sq*sq;
+          const real Sre = (numRe*denRe - sq*sq)/den;
+          Gk = -dz/(2.0*kmod)*(1.0 + 2.0*Sre);
         }
         rXP(k,j,i) *= (PI4G*Gk);
       });
@@ -748,11 +748,11 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
   // --- 8. z inverse (local, in place)
   fftZ->Backward(rhoXP, rhoXP, 1.0/nzPad);
 
-  // --- 8b. Euler-Maclaurin boundary correction, part 2 (analytic kernel
-  // only): add h^2/24 * 4 pi G * [f'(b) - f'(a)] with
+  // --- 8b. Euler-Maclaurin boundary correction, part 2: add
+  // h^2/24 * 4 pi G * [f'(b) - f'(a)] with
   // f(z') = g_k(z_i - z') rho(z'), to each compact plane of the pencil head.
   // The k is the same sheared in-plane wavenumber as the kernel multiply.
-  if(useAnalyticKernel) {
+  {
     IdefixArray3D<complex> rXP2 = rhoXP;
     IdefixArray3D<complex> ed = emEdge;
     const real Lx0 = grid->xend[IDIR]-grid->xbeg[IDIR];
@@ -857,9 +857,7 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
   // the raw convolution, which this term cancels to O(h^4).
   IdefixArray3D<real> phiLocal = phi;
   const real hzEnd = (grid->xend[KDIR]-grid->xbeg[KDIR])/nzGlob;
-  const real kinkC = useAnalyticKernel
-                     ? (hzEnd*hzEnd/12.0)*4.0*M_PI*data->gravity->gravCst
-                     : 0.0;
+  const real kinkC = (hzEnd*hzEnd/12.0)*4.0*M_PI*data->gravity->gravCst;
   idefix_for("SGSB3C_UnpackPhi", data->beg[KDIR], data->end[KDIR],
                                 data->beg[JDIR], data->end[JDIR],
                                 data->beg[IDIR], data->end[IDIR],
@@ -956,86 +954,39 @@ void SelfGravityShearingBox3D::SolvePoisson() {
   const real L = this->alpha * Lx2;
   const real TWO_PI = 2.0*M_PI;
   const real PI4G = 4.0*M_PI*gravCst;
-  if(useAnalyticKernel) {
-    // Analytic kernel (doubled grid): the closed-form z-DFT of the
-    // mirror-packed free-space kernel samples,
-    //   k2[q] = dz*g_k(q*dz)  for q = 0..Nz-1,  k2[2Nz-q] = k2[q],
-    // i.e. the raw (midpoint-rule) convolution of g_k with the padded
-    // density, computed per bin without a kernel FFT. For k > 0,
-    // g_k(q*dz) = -exp(-k*q*dz)/(2k) is geometric in q, so its cosine
-    // transform sums in closed form:
-    //   Ghat(kz) = -dz/(2k) * (1 + 2*Re[ (z - z^Nz)/(1 - z) ]),
-    // with z = exp(-k*dz - i*theta), theta = 2*pi*kz/(2*Nz) and
-    // z^Nz = exp(-k*Lz)*(-1)^kz. For k = 0, g_0(z) = |z|/2 on |z| < L and the
-    // (single) kx = ky = 0 mode is summed directly.
-    // The shear enters exactly as in the spectral kernel, through the
-    // shifted in-plane wave number kx -> kx - ddy*ky.
-    const int nkz = nk;               // global Nz (no decomposition along z)
-    const int nPad = vgfPadding*nkz;  // = 2*Nz
-    const real dz = Lx2/nkz;
-    idefix_for("SGSB3D_KernelAnalytic", 0, nloc[2], 0, nloc[1], 0, nloc[0],
-      KOKKOS_LAMBDA(int k, int j, int i) {
-        const int gi = low0 + i;
-        const int gj = low1 + j;
-        const int gk = low2 + k;
-        const int ni = (2*gi <= nGlob0) ? gi : gi - nGlob0;
-        const int njs = (2*gj <= nGlob1) ? gj : gj - nGlob1;
-        const real ky = TWO_PI*njs/Lx1;
-        const real kx = TWO_PI*ni/Lx0 - ddy*ky;
-        const real k2d = kx*kx + ky*ky;
-        const real theta = TWO_PI*gk/nPad;
+  // Spectral kernel: eq. 14 of Rendon Restrepo & Gressel 2026, sampled at
+  // the discrete kz modes of the quadrupled grid - the exact weights of the
+  // discrete problem (the historical method).
+idefix_for("SGSB3D_KernelFFT", 0, nloc[2], 0, nloc[1], 0, nloc[0],
+    KOKKOS_LAMBDA(int k, int j, int i) {
+      const int gi = low0 + i;
+      const int gj = low1 + j;
+      const int gk = low2 + k;
+      // In-plane wave numbers (periodic dimensions). The x spectrum is full:
+      // use signed mode numbers so that the ddy shear shift is applied to
+      // both signs of kx.
+      const int ni = (2*gi <= nGlob0) ? gi : gi - nGlob0;
+      const int njs = (2*gj <= nGlob1) ? gj : gj - nGlob1;
+      const real ky = TWO_PI*njs/Lx1;
+      const real kx = TWO_PI*ni/Lx0 - ddy*ky;
+      const real k2d = kx*kx + ky*ky;
+      // Vertical wave number of the padded domain. The z spectrum is halved
+      // (r2c along z): gk spans the non-negative modes only, and the
+      // negative modes are reconstructed by the c2r via Hermitian symmetry
+      // (the Green's function is even in kz).
+      const real kz = TWO_PI*gk/(vgfPadding*Lx2);
 
-        real Gk = 0.0;
-        if(k2d == 0.0) {
-          real s = 0.0;
-          for(int q = 1; q < nkz; q++) s += q*cos(theta*q);
-          Gk = dz*dz*s;
-        } else {
-          const real kmod = sqrt(k2d);
-          const real w = exp(-kmod*dz);
-          const real cq = w*cos(theta);
-          const real sq = w*sin(theta);
-          const real wN = exp(-kmod*Lx2)*((gk % 2 == 0) ? 1.0 : -1.0);
-          const real numRe = cq - wN;
-          const real denRe = 1.0 - cq;
-          const real den = denRe*denRe + sq*sq;
-          const real Sre = (numRe*denRe - sq*sq)/den;
-          Gk = -dz/(2.0*kmod)*(1.0 + 2.0*Sre);
-        }
-        phiFLocal(k,j,i) = rhoFLocal(k,j,i) * (PI4G*Gk);
-      });
-  } else {
-  idefix_for("SGSB3D_KernelFFT", 0, nloc[2], 0, nloc[1], 0, nloc[0],
-      KOKKOS_LAMBDA(int k, int j, int i) {
-        const int gi = low0 + i;
-        const int gj = low1 + j;
-        const int gk = low2 + k;
-        // In-plane wave numbers (periodic dimensions). The x spectrum is full:
-        // use signed mode numbers so that the ddy shear shift is applied to
-        // both signs of kx.
-        const int ni = (2*gi <= nGlob0) ? gi : gi - nGlob0;
-        const int njs = (2*gj <= nGlob1) ? gj : gj - nGlob1;
-        const real ky = TWO_PI*njs/Lx1;
-        const real kx = TWO_PI*ni/Lx0 - ddy*ky;
-        const real k2d = kx*kx + ky*ky;
-        // Vertical wave number of the padded domain. The z spectrum is halved
-        // (r2c along z): gk spans the non-negative modes only, and the
-        // negative modes are reconstructed by the c2r via Hermitian symmetry
-        // (the Green's function is even in kz).
-        const real kz = TWO_PI*gk/(vgfPadding*Lx2);
-
-        real Gk = 0.0;
-        if(k2d == 0.0 && kz == 0.0) {
-          Gk = 0.5*L*L;
-        } else if(k2d == 0.0) {
-          Gk = (kz*L*sin(kz*L) + cos(kz*L) - 1.0)/(kz*kz);
-        } else {
-          const real k = sqrt(k2d);
-          Gk = -(exp(-k*L)*((kz/k)*sin(kz*L) - cos(kz*L)) + 1.0)/(k2d + kz*kz);
-        }
-        phiFLocal(k,j,i) = rhoFLocal(k,j,i) * (PI4G*Gk);
-      });
-  }
+      real Gk = 0.0;
+      if(k2d == 0.0 && kz == 0.0) {
+        Gk = 0.5*L*L;
+      } else if(k2d == 0.0) {
+        Gk = (kz*L*sin(kz*L) + cos(kz*L) - 1.0)/(kz*kz);
+      } else {
+        const real k = sqrt(k2d);
+        Gk = -(exp(-k*L)*((kz/k)*sin(kz*L) - cos(kz*L)) + 1.0)/(k2d + kz*kz);
+      }
+      phiFLocal(k,j,i) = rhoFLocal(k,j,i) * (PI4G*Gk);
+    });
 
   fft->C2R(phiF, phiPacked);
 
