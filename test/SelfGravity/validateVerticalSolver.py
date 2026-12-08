@@ -31,6 +31,11 @@ of the method specification; it also cross-checks the closed-form kernel
 used by the C++ solver (the exact z-DFT of the packed kernel table) and the
 padding-offset independence of the raw convolution.
 
+Note on 4 pi G: every term of the solve (raw convolution, kink and EM
+corrections) carries the same 4 pi G factor, as in the C++ solver where it
+enters at the kernel multiply. The specification's reference implementation
+hard-codes 4 pi G = 1 into the raw convolution; this port generalises it.
+
 Run with:  python3 validateVerticalSolver.py   (no dependencies)
 """
 
@@ -152,7 +157,7 @@ def conv2(Nz, kern, rho, offset=None):
         for i in range(M)
     ]
     fft(pr, True)
-    return [pr[offset + j][0] * h for j in range(Nz)]
+    return [pr[offset + j][0] * h * FOUR_PI_G for j in range(Nz)]
 
 
 def conv4(Nz, k, rho):
@@ -170,7 +175,7 @@ def conv4(Nz, k, rho):
         for m in range(M4)
     ]
     fft(pr, True)
-    return [pr[off + j][0] for j in range(Nz)]
+    return [pr[off + j][0] * FOUR_PI_G for j in range(Nz)]
 
 
 # ---------------------------------------------------------------
@@ -212,7 +217,7 @@ def solve_mode_closed_form(Nz, k, rho):
         for m in range(M)
     ]
     fft(pr, True)
-    return [pr[j][0] for j in range(Nz)]
+    return [pr[j][0] * FOUR_PI_G for j in range(Nz)]
 
 
 # ---------------------------------------------------------------
@@ -247,7 +252,7 @@ def em_corr(rho, h, k, bad_stencil=False):
         else:
             fb = 0.5 * math.exp(-k * (b - z)) * rb + gk(z - b, k) * db
             fa = -0.5 * math.exp(-k * (z - a)) * ra + gk(z - a, k) * da
-        out.append((h * h / 24.0) * (fb - fa))
+        out.append((h * h / 24.0) * FOUR_PI_G * (fb - fa))
     return out
 
 

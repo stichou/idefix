@@ -64,6 +64,7 @@ class SelfGravityShearingBox3D final : public SelfGravity {
   IdefixArray3D<complex> rhoY;     ///< (nz, ny/2+1, nxLoc) y-spectral slab
   IdefixArray3D<complex> rhoX;     ///< pencil P1: (zLoc, kyLoc, nx), x full
   IdefixArray3D<complex> rhoXP;    ///< pencil P2: (vgfPadding*nz, ky2Loc, x2Loc), z full
+  IdefixArray3D<complex> emEdge;   ///< EM edge fits: (4, ky2Loc, x2Loc)
   // Pencil P1 (after the first transpose): full x, slice of the (ky, kz)
   // space. In the simple case (nproc <= Ny/2+1) the split is along ky only
   // and P1 = P2.

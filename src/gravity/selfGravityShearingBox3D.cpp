@@ -57,13 +57,19 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
   // Two equivalent formulations of the VGF-HybridBC Green's function:
   // - "spectral": eq. 14 of Rendon Restrepo & Gressel 2026, sampled at the
   //   discrete kz modes of the quadrupled grid (historical behaviour).
-  // - "analytic": the closed-form real-space kernel
-  //     g_k(z) = -exp(-k|z|)/(2k) for |z| < L, 0 otherwise   (k > 0)
-  //     g_0(z) = |z|/2 for |z| < L, 0 otherwise
-  //   whose continuum Fourier transform is exactly eq. 14. Being compactly
-  //   supported in |z| < L = alpha*Lz, it is applied on the doubled grid
-  //   through its exact z-DFT (closed form, see SolvePoisson), which halves
-  //   the FFT volume and the memory footprint of the solver.
+  // - "analytic": the free-space kernel
+  //     g_k(z) = -exp(-k|z|)/(2k)   (k > 0),   g_0(z) = |z|/2,
+  //   sampled on the doubled (2Nz) grid and applied in Fourier space through
+  //   its exact closed-form z-DFT (see SolvePoisson). This computes the
+  //   composite midpoint rule for the box-restricted integral
+  //   4 pi G int_a^b g_k(z-z') rho(z') dz' - accurate to 2nd order on its
+  //   own. Two corrections raise it to clean 4th order (see
+  //   test/SelfGravity/validateVerticalSolver.py):
+  //   - the kink correction +h_z^2/12 * 4 pi G * rho (the slope kink of g_k
+  //     at d = 0; mode-independent, applied once in real space);
+  //   - the Euler-Maclaurin boundary correction h_z^2/24 * 4 pi G *
+  //     [f'(b) - f'(a)] with f = g_k*rho, per mode, from inside-the-box
+  //     3-cell quadratic edge stencils.
   std::string strKernel = input.GetOrSet<std::string>("SelfGravity","kernel",0,"spectral");
   if(strKernel == "spectral") {
     useAnalyticKernel = false;
@@ -205,6 +211,7 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
     rhoX = IdefixArray3D<complex>("SGSB3C_RhoX", zLocal, kyLocal, nx);
     rhoXP = IdefixArray3D<complex>("SGSB3C_RhoXP", vgfPadding*nzGlob, ky2Local,
                                    x2Local);
+    emEdge = IdefixArray3D<complex>("SGSB3C_EmEdge", 4, ky2Local, x2Local);
     fftY = std::make_unique<LocalFft>(std::array<int,3>{nxLoc, ny, nzLoc}, 1,
                                        LocalFftKind::R2C);
     fftYinv = std::make_unique<LocalFft>(std::array<int,3>{nxLoc, ny, nzLoc}, 1,
@@ -644,6 +651,29 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
       });
   }
 
+  // --- 5b. Euler-Maclaurin boundary correction, part 1: per-mode
+  // inside-the-box quadratic edge fits of the mode amplitude, from the
+  // compact planes of the padded pencil (analytic kernel only). The pencil
+  // owns the full z column, so the fits are decomposition-invariant.
+  if(useAnalyticKernel) {
+    IdefixArray3D<complex> rXP2 = rhoXP;
+    IdefixArray3D<complex> ed = emEdge;
+    const real hz = (grid->xend[KDIR]-grid->xbeg[KDIR])/nzGlob;
+    idefix_for("SGSB3C_EmFit", 0, ky2Local, 0, x2Local,
+      KOKKOS_LAMBDA (int j, int i) {
+        const complex r0 = rXP2(0,j,i);
+        const complex r1 = rXP2(1,j,i);
+        const complex r2 = rXP2(2,j,i);
+        const complex rN1 = rXP2(nzGlob-1,j,i);
+        const complex rN2 = rXP2(nzGlob-2,j,i);
+        const complex rN3 = rXP2(nzGlob-3,j,i);
+        ed(0,j,i) = (15.0*r0 - 10.0*r1 + 3.0*r2)/8.0;        // rho(a)
+        ed(1,j,i) = -(2.0*r0 - 3.0*r1 + r2)/hz;             // rho'(a)
+        ed(2,j,i) = (15.0*rN1 - 10.0*rN2 + 3.0*rN3)/8.0;     // rho(b)
+        ed(3,j,i) = (2.0*rN1 - 3.0*rN2 + rN3)/hz;           // rho'(b)
+      });
+  }
+
   // --- 6. z transform (local, in place)
   fftZ->Forward(rhoXP, rhoXP);
 
@@ -718,6 +748,49 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
   // --- 8. z inverse (local, in place)
   fftZ->Backward(rhoXP, rhoXP, 1.0/nzPad);
 
+  // --- 8b. Euler-Maclaurin boundary correction, part 2 (analytic kernel
+  // only): add h^2/24 * 4 pi G * [f'(b) - f'(a)] with
+  // f(z') = g_k(z_i - z') rho(z'), to each compact plane of the pencil head.
+  // The k is the same sheared in-plane wavenumber as the kernel multiply.
+  if(useAnalyticKernel) {
+    IdefixArray3D<complex> rXP2 = rhoXP;
+    IdefixArray3D<complex> ed = emEdge;
+    const real Lx0 = grid->xend[IDIR]-grid->xbeg[IDIR];
+    const real Lx1 = grid->xend[JDIR]-grid->xbeg[JDIR];
+    const real Lx2 = grid->xend[KDIR]-grid->xbeg[KDIR];
+    const real zA = grid->xbeg[KDIR];
+    const real zB = grid->xend[KDIR];
+    const real hz = Lx2/nzGlob;
+    const real gravCst = data->gravity->gravCst;
+    const real TWO_PI = 2.0*M_PI;
+    const real PI4G = 4.0*M_PI*gravCst;
+    const int x2Off = this->x2Offset;
+    const int ky2Off = this->ky2Offset;
+    idefix_for("SGSB3C_EmCorrect", 0, nzGlob, 0, ky2Local, 0, x2Local,
+      KOKKOS_LAMBDA (int k, int j, int i) {
+        const int gi = x2Off + i;
+        const int ni = (2*gi <= nx) ? gi : gi - nx;
+        const int gj = ky2Off + j;
+        const real ky = TWO_PI*gj/Lx1;
+        const real kx = TWO_PI*ni/Lx0 - ddy*ky;
+        const real k2d = kx*kx + ky*ky;
+        const real z = zA + (k + 0.5)*hz;
+        complex fb, fa;
+        if(k2d == 0.0) {
+          fb = 0.5*ed(2,j,i) + 0.5*(zB - z)*ed(3,j,i);
+          fa = -0.5*ed(0,j,i) + 0.5*(z - zA)*ed(1,j,i);
+        } else {
+          const real kmod = sqrt(k2d);
+          const real eB = exp(-kmod*(zB - z));
+          const real eA = exp(-kmod*(z - zA));
+          // g_k(z - b) = -exp(-k|z-b|)/(2k), z < b
+          fb = 0.5*eB*ed(2,j,i) - (eB/(2.0*kmod))*ed(3,j,i);
+          fa = -0.5*eA*ed(0,j,i) - (eA/(2.0*kmod))*ed(1,j,i);
+        }
+        rXP2(k,j,i) += (hz*hz/24.0)*PI4G*(fb - fa);
+      });
+  }
+
   // --- 9. Truncate to the active planes: in the general case the second
   // transpose reads them directly from the head of the P2 buffer; in the
   // simple case the truncation is a copy.
@@ -777,13 +850,22 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
     }
   }
 
-  // --- 13. Unpack the potential and fill the ghost cells
+  // --- 13. Unpack the potential and fill the ghost cells. The analytic
+  // kernel also receives the kink correction +h_z^2/12 * 4 pi G * rho
+  // (mode-independent, so applied once here in real space): the slope
+  // discontinuity of g_k at d = 0 gives a local O(h^2) quadrature error of
+  // the raw convolution, which this term cancels to O(h^4).
   IdefixArray3D<real> phiLocal = phi;
+  const real hzEnd = (grid->xend[KDIR]-grid->xbeg[KDIR])/nzGlob;
+  const real kinkC = useAnalyticKernel
+                     ? (hzEnd*hzEnd/12.0)*4.0*M_PI*data->gravity->gravCst
+                     : 0.0;
   idefix_for("SGSB3C_UnpackPhi", data->beg[KDIR], data->end[KDIR],
                                 data->beg[JDIR], data->end[JDIR],
                                 data->beg[IDIR], data->end[IDIR],
     KOKKOS_LAMBDA (int k, int j, int i) {
-      phiLocal(k, j, i) = rhoC(k - kbeg, j - jbeg, i - ibeg);
+      phiLocal(k, j, i) = rhoC(k - kbeg, j - jbeg, i - ibeg)
+                          + kinkC*Vc(RHO, k, j, i);
     });
 
   SetBoundaries(phi);
@@ -875,13 +957,13 @@ void SelfGravityShearingBox3D::SolvePoisson() {
   const real TWO_PI = 2.0*M_PI;
   const real PI4G = 4.0*M_PI*gravCst;
   if(useAnalyticKernel) {
-    // Analytic kernel (doubled grid): apply the exact z-DFT of the sampled
-    // real-space Green's function, symmetrically packed on the padded grid,
+    // Analytic kernel (doubled grid): the closed-form z-DFT of the
+    // mirror-packed free-space kernel samples,
     //   k2[q] = dz*g_k(q*dz)  for q = 0..Nz-1,  k2[2Nz-q] = k2[q],
-    // whose cyclic convolution with the packed density is the exact discrete
-    // aperiodic convolution (g_k is compactly supported in |z| < L, and only
-    // lags |z| <= Lz-dz occur). For k > 0, g_k(q*dz) = -dz*exp(-k*q*dz)/(2k)
-    // is geometric in q, so its cosine transform sums in closed form:
+    // i.e. the raw (midpoint-rule) convolution of g_k with the padded
+    // density, computed per bin without a kernel FFT. For k > 0,
+    // g_k(q*dz) = -exp(-k*q*dz)/(2k) is geometric in q, so its cosine
+    // transform sums in closed form:
     //   Ghat(kz) = -dz/(2k) * (1 + 2*Re[ (z - z^Nz)/(1 - z) ]),
     // with z = exp(-k*dz - i*theta), theta = 2*pi*kz/(2*Nz) and
     // z^Nz = exp(-k*Lz)*(-1)^kz. For k = 0, g_0(z) = |z|/2 on |z| < L and the
