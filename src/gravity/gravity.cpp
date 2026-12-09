@@ -92,7 +92,7 @@ Gravity::Gravity(Input &input, DataBlock *datain) {
                                 data->np_tot[KDIR], data->np_tot[JDIR], data->np_tot[IDIR]);
     haveInitialisedPotential = true;
   }
-  if(haveBodyForce && !haveInitialisedBodyForce) {
+  if((haveBodyForce || haveSelfGravityForce) && !haveInitialisedBodyForce) {
     bodyForceVector = IdefixArray4D<real>("Gravity_bodyForce", COMPONENTS,
                                 data->np_tot[KDIR], data->np_tot[JDIR], data->np_tot[IDIR]);
     haveInitialisedBodyForce = true;
@@ -108,6 +108,7 @@ Gravity::Gravity(Input &input, DataBlock *datain) {
   if(haveSelfGravityPotential) {
     if(!haveInitialisedSelfGravity) {
       selfGravity = SelfGravity::Create(input, this->data);
+    haveSelfGravityForce = !selfGravity->HasPotential();
     }
     selfGravity->Init(input, this->data);
     haveInitialisedSelfGravity = true;
@@ -178,9 +179,20 @@ void Gravity::ComputeGravity(int stepNumber) {
       // Solving Poisson for the current gas density distribution
       if(stepNumber % selfGravity->skipSelfGravity == 0) selfGravity->SolvePoisson();
 
-      // Adding gas self-gravity contribution to global gravity potential
-      selfGravity->AddSelfGravityPotential(phiP);
+      if(selfGravity->HasPotential()) {
+        // Adding gas self-gravity contribution to global gravity potential
+        selfGravity->AddSelfGravityPotential(phiP);
+      } else {
+        // Force-based solver: the solver accumulates its force components
+        // into the body force vector (zeroed for this step below).
+        selfGravity->AddSelfGravityForce(bodyForceVector);
+      }
     }
+  }
+  if(haveSelfGravityForce) {
+    // The force-based self-gravity solver accumulates into the body force
+    // vector: start each step from zero.
+    Kokkos::deep_copy(bodyForceVector, 0.0);
   }
   if(haveBodyForce) {
     // When bodyforce is enabled, it has to be a userdefined function, enrolled previously

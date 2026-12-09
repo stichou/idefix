@@ -42,6 +42,19 @@ class SelfGravity {
   virtual void AddSelfGravityPotential(IdefixArray3D<real> &) = 0;
   virtual void EnrollUserDefBoundary(Laplacian::UserDefBoundaryFunc myFunc) = 0;
 
+  // Whether the solver produces a potential (the default) or directly a
+  // body force (e.g. the polar disc solvers, whose kernels yield the force
+  // components rather than a potential). Force-based solvers override
+  // this to return false and implement AddSelfGravityForce instead.
+  virtual bool HasPotential() const { return true; }
+  // Append the self-gravity force components to the body force vector
+  // (a (COMPONENTS, k, j, i) array, in the geometry's orthonormal basis).
+  // Only called for force-based solvers, after SolvePoisson.
+  virtual void AddSelfGravityForce(IdefixArray4D<real> &) {
+    IDEFIX_ERROR("SelfGravity: this solver does not implement a body force "
+                 "output (it is potential-based).");
+  }
+
   static std::unique_ptr<SelfGravity> Create(Input &, DataBlock *);
 
   real currentError{0};       // last error of the iterative solver

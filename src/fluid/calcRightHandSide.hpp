@@ -243,7 +243,8 @@ struct Fluid_CalcRHSFunctor {
 
       // BodyForce
       bodyForce = hydro->data->gravity->bodyForceVector;
-      needBodyForce = hydro->data->gravity->haveBodyForce;
+      needBodyForce = hydro->data->gravity->haveBodyForce
+                      || hydro->data->gravity->haveSelfGravityForce;
     }
 
     // parabolic terms

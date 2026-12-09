@@ -50,6 +50,7 @@ class Gravity {
   bool haveCentralMassPotential{false}; ///< Whether a potential is due to the central mass
   bool havePlanetsPotential{false};     ///< Whether a potential is due to planet(s)
   bool haveSelfGravityPotential{false}; ///< Whether a potential is defined through self-gravity
+  bool haveSelfGravityForce{false};     ///< Whether the self-gravity solver is force-based
 
   bool haveBodyForce{false};            ///< Whether a body force (=acceleration) is present
 
