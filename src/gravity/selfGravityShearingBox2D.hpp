@@ -20,8 +20,9 @@
 #include <memory>
 
 #include "selfGravity.hpp"
-#include "heffteFft.hpp"
+#include "localFft.hpp"
 #include "shearRemap.hpp"
+#include "spectralTranspose.hpp"
 
 #ifdef WITH_MPI
 #include "mpi.hpp"
@@ -48,22 +49,31 @@ class SelfGravityShearingBox2D final : public SelfGravity {
   void CheckCompatibility();
   void SetBoundaries(IdefixArray3D<real> &);
 
-  std::unique_ptr<HeffteFft> fft;
+  // Compact (SAFI) pipeline: local batched transforms + a single pencil
+  // transpose (the only communicating stage). The shear is handled exactly
+  // by spectral phases (SAFI): the unshear multiplies the y-spectrum of
+  // each x-column by exp(+i ky delta(x)) while x is still real, and the
+  // re-shear applies the conjugate phase on the way back. This replaces
+  // the interpolated remap of the original solver: no interpolation
+  // anywhere in the solve.
+  std::unique_ptr<LocalFft> fftY;      ///< y r2c on the local slab
+  std::unique_ptr<LocalFft> fftYinv;   ///< y c2r on the local slab
+  std::unique_ptr<LocalFft> fftX;      ///< x c2c on the pencil
+  std::unique_ptr<SpectralTranspose> transpose;  ///< slab <-> pencil
 
   // Packed local active arrays (no ghost cells), following the input box layout
-  IdefixArray3D<real> rho;
-  IdefixArray3D<real> phiPacked;
-  IdefixArray3D<real> remapScratch;  ///< work array for the shear remap
+  IdefixArray3D<real> rho;            ///< packed density, then the packed potential
   IdefixArray3D<real> ghostScratch;  ///< work array for the shear-periodic ghost fill
   // Potential with ghost cells
   IdefixArray3D<real> phi;
-  // Local complex spectral coefficients, following the output box layout
-  IdefixArray3D<complex> rhoF;
-  IdefixArray3D<complex> phiF;
+  // y-spectral slab: (1, Ny/2+1, nx_loc) complex; the x transform runs on
+  // it directly when nproc(X1) = 1 (it aliases the pencil)
+  IdefixArray3D<complex> rhoY;
+  // x/y-spectral pencil: (1, ky_loc, Nx) complex, x full per rank
+  IdefixArray3D<complex> rhoX;
 
-  std::array<int,3> worldSize{1,1,1};  // global active sizes, (i,j,k) order
-  std::array<int,3> outLow{0,0,0};      // local complex box, (i,j,k) order
-  std::array<int,3> outSize{1,1,1};     // local complex box, (i,j,k) order
+  int kyOffset{0};  ///< global index of the first ky mode of the local pencil
+  int kyLocal{0};   ///< number of ky modes of the local pencil
 
   KernelType kernelType{RAZOR};
   real lambda{0.0};       ///< softening length of the razor-thin disc kernel

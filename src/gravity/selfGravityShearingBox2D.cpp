@@ -15,6 +15,7 @@
 
 #ifdef WITH_HEFFTE
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <sstream>
@@ -23,6 +24,7 @@
 
 #include "idefix.hpp"
 #include "selfGravityShearingBox2D.hpp"
+
 #include "heffteFft.hpp"
 #include "dataBlock.hpp"
 #include "fluid.hpp"
@@ -49,18 +51,45 @@ void SelfGravityShearingBox2D::Init(Input &input, DataBlock *datain) {
   rho = IdefixArray3D<real>("SGSB2D_Density", data->np_int[KDIR],
                                             data->np_int[JDIR],
                                             data->np_int[IDIR]);
-  phiPacked = IdefixArray3D<real>("SGSB2D_Potential", data->np_int[KDIR],
-                                                 data->np_int[JDIR],
-                                                 data->np_int[IDIR]);
   phi = IdefixArray3D<real>("SGSB2D_Phi", data->np_tot[KDIR],
                                         data->np_tot[JDIR],
                                         data->np_tot[IDIR]);
-  remapScratch = IdefixArray3D<real>("SGSB2D_Remap", data->np_int[KDIR],
-                                                 data->np_int[JDIR],
-                                                 data->np_int[IDIR]);
   ghostScratch = IdefixArray3D<real>("SGSB2D_GhostScratch", data->np_tot[KDIR],
                                                data->np_tot[JDIR],
                                                2*data->nghost[IDIR]);
+
+  // Compact pipeline layout (see SolvePoisson): the y-spectral slab and
+  // the ky pencils. The pencil is the slab itself when x is already
+  // local (no transpose at all).
+  const int nx = grid->np_int[IDIR];      // global
+  const int ny = grid->np_int[JDIR];      // global (nproc(X2) = 1)
+  const int nyh = ny/2 + 1;
+  const int nproc = grid->nproc[IDIR];
+  const int rank = idfx::prank;
+  const int nxLoc = data->np_int[IDIR];
+  kyLocal = nyh/nproc + ((rank < nyh % nproc) ? 1 : 0);
+  kyOffset = (nyh/nproc)*rank + std::min(rank, nyh % nproc);
+  rhoY = IdefixArray3D<complex>("SGSB2D_RhoY", data->np_int[KDIR], nyh, nxLoc);
+  if(nproc == 1) {
+    rhoX = rhoY;   // the pencil aliases the slab: the x transform runs on it
+  } else {
+    rhoX = IdefixArray3D<complex>("SGSB2D_RhoX", data->np_int[KDIR], kyLocal,
+                                  nx);
+  }
+  fftY = std::make_unique<LocalFft>(
+      std::array<int,3>{nxLoc, ny, data->np_int[KDIR]}, 1, LocalFftKind::R2C);
+  fftYinv = std::make_unique<LocalFft>(
+      std::array<int,3>{nxLoc, ny, data->np_int[KDIR]}, 1, LocalFftKind::C2R);
+  fftX = std::make_unique<LocalFft>(
+      std::array<int,3>{nx, kyLocal, data->np_int[KDIR]}, 0, LocalFftKind::C2C);
+  if(nproc > 1) {
+    transpose = std::make_unique<SpectralTranspose>(
+        std::array<int,3>{nx, nyh, data->np_int[KDIR]},
+        std::array<int,3>{nxLoc, nyh, data->np_int[KDIR]},
+        std::array<int,3>{data->gbeg[IDIR] - data->nghost[IDIR], 0, 0},
+        std::array<int,3>{nx, kyLocal, data->np_int[KDIR]},
+        std::array<int,3>{0, kyOffset, 0});
+  }
 
   // Kernel parameters
   std::string strKernel = input.GetOrSet<std::string>("SelfGravity","kernel",0,"razor");
@@ -93,24 +122,6 @@ void SelfGravityShearingBox2D::Init(Input &input, DataBlock *datain) {
       IDEFIX_ERROR("SelfGravityShearingBox2D: eta must be strictly positive.");
     }
   }
-
-  // Global and local descriptions of the runtime domain decomposition (i,j,k order)
-  worldSize = {grid->np_int[IDIR], grid->np_int[JDIR], grid->np_int[KDIR]};
-  std::array<int,3> localSize = {data->np_int[IDIR], data->np_int[JDIR], data->np_int[KDIR]};
-  std::array<int,3> localOffset = {data->gbeg[IDIR] - data->nghost[IDIR],
-                                   data->gbeg[JDIR] - data->nghost[JDIR],
-                                   data->gbeg[KDIR] - data->nghost[KDIR]};
-
-  fft = std::make_unique<HeffteFft>(worldSize, localSize, localOffset);
-
-  outLow = fft->getOutboxLow();
-  outSize = fft->getOutboxSize();
-  rhoF = IdefixArray3D<complex>("SGSB2D_rhoHat", outSize[2],
-                                              outSize[1],
-                                              outSize[0]);
-  phiF = IdefixArray3D<complex>("SGSB2D_phiHat", outSize[2],
-                                              outSize[1],
-                                              outSize[0]);
 
   #ifdef WITH_MPI
   std::vector<int> mapVars;
@@ -154,19 +165,30 @@ void SelfGravityShearingBox2D::CheckCompatibility() {
       }
     }
   }
-  if(grid->nproc[IDIR] > 1 && grid->nproc[JDIR] > 1) {
-    IDEFIX_ERROR("SelfGravityShearingBox2D requires a slab decomposition: "
-                 "use -dec n 1 or -dec 1 n.");
+  // The compact pipeline performs a local y transform followed by exact
+  // spectral shear phases (SAFI): the y direction must be local at all
+  // times, and the single pencil transpose gathers x while splitting the
+  // ky modes across ranks, so the rank count along X1 is bounded by the
+  // number of ky modes.
+  if(grid->nproc[JDIR] > 1) {
+    IDEFIX_ERROR("SelfGravityShearingBox2D requires no domain decomposition "
+                 "along X2: use -dec n 1.");
   }
-  if(sbS != 0.0 && grid->nproc[JDIR] > 1) {
-    IDEFIX_ERROR("SelfGravityShearingBox2D with a non-zero shear requires no domain "
-                  "decomposition along X2: use -dec n 1.");
+  const int nyh = grid->np_int[JDIR]/2 + 1;
+  if(grid->nproc[IDIR] > nyh) {
+    std::stringstream msg;
+    msg << "SelfGravityShearingBox2D: the compact pipeline splits the "
+        << nyh << " ky modes of the y spectrum across ranks and requires "
+        << "nproc(X1) <= " << nyh << " (use -dec n 1 with n <= " << nyh
+        << ").";
+    IDEFIX_ERROR(msg);
   }
 }
 
 void SelfGravityShearingBox2D::ShowConfig() {
-  idfx::cout << "SelfGravityShearingBox2D: Using the heFFTe-based 2D shearing box "
-             << "spectral solver (slab decomposition)." << std::endl;
+  idfx::cout << "SelfGravityShearingBox2D: Using the compact 2D shearing box "
+             << "spectral solver (local transforms, SAFI spectral shear "
+             << "phases, single pencil transpose)." << std::endl;
   if(kernelType == RAZOR) {
     idfx::cout << "SelfGravityShearingBox2D: razor-thin disc kernel with lambda = "
                << lambda << " (H = " << scaleHeight << ")." << std::endl;
@@ -318,6 +340,28 @@ void SelfGravityShearingBox2D::SetBoundaries(IdefixArray3D<real> &arr) {
   idfx::popRegion();
 }
 
+// Compact (SAFI) pipeline:
+//   1. pack rho into the local slab (np_int[KDIR], Ny, nx_loc)
+//   2. local y-r2c                     -> (nz, Ny/2+1, nx_loc)
+//   2b. SAFI unshear: rho_hat(ky) *= exp(+i ky delta(x)) per x-column,
+//       while x is still real. delta(x) = ddy*x is the residual shear
+//       accumulated since the last completed wrap; the phase is
+//       2*pi-periodic in delta, so no wrapping is needed and the shift
+//       is exact (this replaces the interpolated remap of the original
+//       solver).
+//   3. transpose to the ky pencils   -> (nz, ky_loc, Nx)  [the only
+//      communication; skipped when x is already local, the pencil
+//      aliases the slab]
+//   4. local x-c2c (in place)
+//   5. kernel multiply: the exact Fourier-space kernel at the sheared
+//      in-plane wave number kx_eff = kx - ddy*ky
+//   6. local x-inverse (scaled 1/Nx)
+//   7. transpose back to the slab      [the only communication]
+//   7b. SAFI re-shear: the conjugate phase
+//   8. local y-c2r (scaled 1/Ny) -> the packed potential
+//   9. unpack and fill the ghost cells
+// The composed normalisation 1/(Nx*Ny) matches the scale::full convention
+// of the original distributed transform, so the kernels are unchanged.
 void SelfGravityShearingBox2D::SolvePoisson() {
   idfx::pushRegion("SelfGravityShearingBox2D::SolvePoisson");
   Kokkos::Timer timer;
@@ -325,117 +369,127 @@ void SelfGravityShearingBox2D::SolvePoisson() {
 
   Grid *grid = data->mygrid;
 
-  // Pack the active density into the contiguous input box
-  IdefixArray4D<real> Vc = data->hydro->Vc;
-  IdefixArray3D<real> rhoLocal = rho;
+  const int nx = grid->np_int[IDIR];      // global
+  const int ny = grid->np_int[JDIR];      // global (nproc(X2) = 1)
+  const int nyh = ny/2 + 1;
+  const int nz = data->np_int[KDIR];
   const int ibeg = data->beg[IDIR];
   const int jbeg = data->beg[JDIR];
   const int kbeg = data->beg[KDIR];
+
+  // --- 1. Pack the active density into the compact slab
+  IdefixArray4D<real> Vc = data->hydro->Vc;
+  IdefixArray3D<real> rhoC = rho;
   idefix_for("SGSB2D_PackRho", data->beg[KDIR], data->end[KDIR],
                               data->beg[JDIR], data->end[JDIR],
                               data->beg[IDIR], data->end[IDIR],
     KOKKOS_LAMBDA (int k, int j, int i) {
-      rhoLocal(k - kbeg, j - jbeg, i - ibeg) = Vc(RHO, k, j, i);
+      rhoC(k - kbeg, j - jbeg, i - ibeg) = Vc(RHO, k, j, i);
     });
 
-  // Forward shear remap: map the density to the fully periodic frame
-  // (each x-column is shifted along y by -S x t)
-  IdefixArray3D<real> fftInput = rho;
-  if(sbS != 0.0) {
-    const real Lx = grid->xend[IDIR]-grid->xbeg[IDIR];
-    const real Ly = grid->xend[JDIR]-grid->xbeg[JDIR];
-    const real dy = Ly/grid->np_int[JDIR];
-    const int iOffset = data->gbeg[IDIR];  // grid->x is ghost-padded
-    ShearRemap::ShiftAlongJ("SGSB2D_RemapFwd", rho, remapScratch, grid->x[IDIR],
-                            +1.0, sbS, data->t, Lx, Ly, dy, iOffset,
-                            data->np_int[KDIR], data->np_int[JDIR],
-                            data->np_int[IDIR]);
-    fftInput = remapScratch;
-  }
-
-  fft->R2C(fftInput, rhoF);
-
-  // Effective in-plane wavevector: kx -> kx - ddy*ky, with the residual
-  // shear slope
-  //   ddy = S*Om * mod(t, Ly/(S*Om*Lx)) = mod(S*Om*Lx*t, Ly)/Lx
-  // (eq. 3 of Rendon Restrepo & Gressel 2026), i.e. the shear accumulated
-  // since the last completed wrap. This MUST equal the shift slope applied
-  // by the remap (ShearRemap::ShiftAlongJ): the remap reindexes the
-  // shear-periodic eigenmodes K_m = 2*pi*m/Lx - (S*Om*t)*ky onto the regular
-  // kx grid, and the Laplacian is only diagonal in that eigenbasis.
+  // Residual shear slope (time wrapped at the shear period): both the SAFI
+  // phase below and the kx shift of the kernel use this slope - the shift
+  // slope applied to the field MUST equal the kernel's kx-shift slope
+  // (the remap/kernel pairing invariant; see validateShearPairing.py).
+  const real Lx = grid->xend[IDIR]-grid->xbeg[IDIR];
+  const real Ly = grid->xend[JDIR]-grid->xbeg[JDIR];
   const real ddy = (sbS != 0.0)
-                   ? sbS*ShearRemap::WrappedTime(data->t, sbS,
-                                                 grid->xend[IDIR]-grid->xbeg[IDIR],
-                                                 grid->xend[JDIR]-grid->xbeg[JDIR])
+                   ? sbS*ShearRemap::WrappedTime(data->t, sbS, Lx, Ly)
                    : 0.0;
 
-  // Apply the self-gravity kernel in Fourier space:
-  //   razor-thin disc: phiHat = -2 pi G exp(-lambda k) rhoHat / k
-  //   Bessel potential: phiHat = -2 pi G exp((eta k H)^2) erfc(eta k H) rhoHat / k
-  IdefixArray3D<complex> rhoFLocal = rhoF;
-  IdefixArray3D<complex> phiFLocal = phiF;
-  const std::array<int,3> nloc = outSize;
-  const int low0 = outLow[0];
-  const int low1 = outLow[1];
-  const int nGlob0 = worldSize[0];
-  const int nGlob1 = worldSize[1];
-  const real Lx0 = grid->xend[IDIR]-grid->xbeg[IDIR];
-  const real Lx1 = grid->xend[JDIR]-grid->xbeg[JDIR];
-  const real gravCst = data->gravity->gravCst;
-  const real lambdaLoc = this->lambda;
-  const real etaLoc = this->eta;
-  const real hLoc = this->scaleHeight;
-  const KernelType kernelLoc = this->kernelType;
-  const real TWO_PI = 2.0*M_PI;
-  idefix_for("SGSB2D_KernelFFT", 0, nloc[2], 0, nloc[1], 0, nloc[0],
-      KOKKOS_LAMBDA(int k, int j, int i) {
-        const int gi = low0 + i;
-        const int gj = low1 + j;
-        real kx = 0.0;
-        real ky = 0.0;
-        // Global mode number along each direction, inactive directions carry k=0
-        if(nGlob0 > 1) {
-          const int n = (2*gi <= nGlob0) ? gi : nGlob0 - gi;
-          kx = TWO_PI*n/Lx0;
-        }
-        if(nGlob1 > 1) {
-          // signed y mode number: the ddy correction is odd in ky
-          const int n = (2*gj <= nGlob1) ? gj : gj - nGlob1;
-          ky = TWO_PI*n/Lx1;
-        }
+  // --- 2. y transform (local)
+  fftY->Forward(rho, rhoY);
+
+  // --- 2b. SAFI unshear (exact spectral shift, while x is real)
+  if(sbS != 0.0) {
+    IdefixArray1D<real> xglob = grid->x[IDIR];
+    const int iOffset = data->gbeg[IDIR];  // grid->x is ghost-padded
+    IdefixArray3D<complex> rY = rhoY;
+    const real TWO_PI_SAFI = 2.0*M_PI;
+    idefix_for("SGSB2D_SafiUnshear", 0, nyh, 0, data->np_int[IDIR],
+      KOKKOS_LAMBDA (int m, int i) {
+        const real ky = TWO_PI_SAFI*m/Ly;
+        const real ph = ky*ddy*xglob(iOffset+i);
+        const complex w(cos(ph), sin(ph));
+        for(int k = 0; k < nz; k++) rY(k,m,i) *= w;
+      });
+  }
+
+  // --- 3. transpose to the ky pencils (skipped when x is local)
+  if(transpose) {
+    transpose->Forward(rhoY, rhoX);
+  }
+
+  // --- 4. x transform (local, in place)
+  fftX->Forward(rhoX, rhoX);
+
+  // --- 5. Kernel multiply: the exact Fourier-space kernel at the sheared
+  // in-plane wave number. The pencil owns the full signed kx range and
+  // the non-negative ky range (y-r2c); the Hermitian half is left
+  // implicit by the c2r.
+  {
+    IdefixArray3D<complex> rX = rhoX;
+    const int kyOff = this->kyOffset;
+    const real gravCst = data->gravity->gravCst;
+    const real lambdaLoc = this->lambda;
+    const real etaLoc = this->eta;
+    const real hLoc = this->scaleHeight;
+    const KernelType kernelLoc = this->kernelType;
+    const real TWO_PI = 2.0*M_PI;
+    const real Lx0 = Lx;
+    const real Lx1 = Ly;
+    idefix_for("SGSB2D_Kernel", 0, nz, 0, kyLocal, 0, nx,
+      KOKKOS_LAMBDA (int k, int j, int i) {
+        // Global mode numbers: signed kx, non-negative ky
+        const int ni = (2*i <= nx) ? i : i - nx;
+        const int gj = kyOff + j;
+        const real ky = TWO_PI*gj/Lx1;
+        const real kx = TWO_PI*ni/Lx0;
+        // Sheared in-plane wave number (eq. 3 of Rendon Restrepo &
+        // Gressel 2026): the shift slope ddy equals the SAFI phase slope.
         const real kxeff = kx - ddy*ky;
         const real k2 = kxeff*kxeff + ky*ky;
         real kern = 0.0;
         if(k2 > 0.0) {
-          const real k = sqrt(k2);
-          const real inv_k = 1.0/k;
+          const real kmod = sqrt(k2);
+          const real inv_k = 1.0/kmod;
           if(kernelLoc == RAZOR) {
-            kern = TWO_PI*gravCst*exp(-lambdaLoc*k)*inv_k;
+            kern = TWO_PI*gravCst*exp(-lambdaLoc*kmod)*inv_k;
           } else {
-            kern = TWO_PI*gravCst*inv_k*ErfcX(etaLoc*k*hLoc);
+            kern = TWO_PI*gravCst*inv_k*ErfcX(etaLoc*kmod*hLoc);
           }
         }
-        phiFLocal(k,j,i) = -rhoFLocal(k,j,i) * kern;
+        rX(k,j,i) *= (-kern);
       });
-
-  fft->C2R(phiF, phiPacked);
-
-  // Inverse shear remap: map the potential back to the shearing frame
-  IdefixArray3D<real> fftOutput = phiPacked;
-  if(sbS != 0.0) {
-    const real Lx = grid->xend[IDIR]-grid->xbeg[IDIR];
-    const real Ly = grid->xend[JDIR]-grid->xbeg[JDIR];
-    const real dy = Ly/grid->np_int[JDIR];
-    const int iOffset = data->gbeg[IDIR];  // grid->x is ghost-padded
-    ShearRemap::ShiftAlongJ("SGSB2D_RemapBwd", phiPacked, remapScratch, grid->x[IDIR],
-                            -1.0, sbS, data->t, Lx, Ly, dy, iOffset,
-                            data->np_int[KDIR], data->np_int[JDIR],
-                            data->np_int[IDIR]);
-    fftOutput = remapScratch;
   }
 
-  // Unpack the potential and fill the ghost cells
-  IdefixArray3D<real> phiPackedLocal = fftOutput;
+  // --- 6. x inverse (local, in place)
+  fftX->Backward(rhoX, rhoX, 1.0/nx);
+
+  // --- 7. transpose back to the slab (skipped when x is local)
+  if(transpose) {
+    transpose->Backward(rhoX, rhoY);
+  }
+
+  // --- 7b. SAFI re-shear: the conjugate phase (while x is real)
+  if(sbS != 0.0) {
+    IdefixArray1D<real> xglob = grid->x[IDIR];
+    const int iOffset = data->gbeg[IDIR];  // grid->x is ghost-padded
+    IdefixArray3D<complex> rY = rhoY;
+    const real TWO_PI_SAFI = 2.0*M_PI;
+    idefix_for("SGSB2D_SafiReshear", 0, nyh, 0, data->np_int[IDIR],
+      KOKKOS_LAMBDA (int m, int i) {
+        const real ky = TWO_PI_SAFI*m/Ly;
+        const real ph = ky*ddy*xglob(iOffset+i);
+        const complex w(cos(ph), -sin(ph));
+        for(int k = 0; k < nz; k++) rY(k,m,i) *= w;
+      });
+  }
+
+  // --- 8. y inverse (local): the packed potential overwrites the slab
+  fftYinv->Backward(rhoY, rho, 1.0/ny);
+
+  // --- 9. Unpack the potential and fill the ghost cells
   IdefixArray3D<real> phiLocal = phi;
   const int ibegPhi = data->beg[IDIR];
   const int jbegPhi = data->beg[JDIR];
@@ -444,7 +498,7 @@ void SelfGravityShearingBox2D::SolvePoisson() {
                                 data->beg[JDIR], data->end[JDIR],
                                 data->beg[IDIR], data->end[IDIR],
     KOKKOS_LAMBDA (int k, int j, int i) {
-      phiLocal(k, j, i) = phiPackedLocal(k - kbegPhi, j - jbegPhi, i - ibegPhi);
+      phiLocal(k, j, i) = rhoC(k - kbegPhi, j - jbegPhi, i - ibegPhi);
     });
 
   SetBoundaries(phi);
