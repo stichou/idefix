@@ -31,6 +31,11 @@ Expected results (verified):
     wrapping the remap time at the shear period (ShearRemap::WrappedTime).
 
 Run with:  python3 validateShearPairing.py   (requires numpy)
+
+DEPRECATION NOTE: this is a development-validation script (pure Python,
+no Idefix dependency, no comparison with Idefix outputs). It is not part
+of the final test suite and is scheduled for removal once the
+verification phase is over; kept for now as a debugging reference.
 """
 
 import numpy as np

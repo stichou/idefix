@@ -37,6 +37,11 @@ enters at the kernel multiply. The specification's reference implementation
 hard-codes 4 pi G = 1 into the raw convolution; this port generalises it.
 
 Run with:  python3 validateVerticalSolver.py   (no dependencies)
+
+DEPRECATION NOTE: this is a development-validation script (pure Python,
+no Idefix dependency, no comparison with Idefix outputs). It is not part
+of the final test suite and is scheduled for removal once the
+verification phase is over; kept for now as a debugging reference.
 """
 
 import math
