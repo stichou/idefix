@@ -95,8 +95,7 @@ class SelfGravityShearingBox3D final : public SelfGravity {
   //   with pencil transposes (the only communication), SAFI phases for the
   //   shear, and the analytic kernel on the doubled (2Nz) grid: midpoint
   //   quadrature of the free-space kernel raised to 4th order by the kink
-  //   and Euler-Maclaurin corrections. The [SelfGravity] kernel option is
-  //   kept as an explicit cross-check of the pairing.
+  //   and Euler-Maclaurin corrections.
   bool useCompactPipeline{false};
 
   // Packed local active arrays (no ghost cells) following the input box layout.
