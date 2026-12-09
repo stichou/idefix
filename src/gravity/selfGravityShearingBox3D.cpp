@@ -72,11 +72,7 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
   //   4 pi G * [f'(b) - f'(a)] per mode, from inside-the-box 3-cell
   //   quadratic edge stencils) raise it to clean 4th order (see
   //   test/SelfGravity/validateVerticalSolver.py).
-  // The pipeline option alone selects the method. The [SelfGravity] kernel
-  // option of earlier revisions is obsolete: "spectral" was tied to the
-  // padded pipeline and "analytic" to the compact one, so it carried no
-  // information beyond the pipeline; a leftover entry is ignored with a
-  // warning.
+  // The pipeline option alone selects the method.
   //
   // Note: a drop-in alternative for the compact pipeline exists (same
   // pipeline, same 2Nz cost): replacing the analytic kernel table by the
@@ -92,12 +88,6 @@ void SelfGravityShearingBox3D::Init(Input &input, DataBlock *datain) {
         << "\". Use \"padded\" (spectral kernel on the 4Nz grid) or "
         << "\"compact\" (analytic kernel on the 2Nz grid).";
     IDEFIX_ERROR(msg);
-  }
-  if(input.CheckEntry("SelfGravity","kernel") > 0) {
-    IDEFIX_WARNING("SelfGravityShearingBox3D: the [SelfGravity] kernel option "
-                   "is obsolete and ignored; the pipeline option selects the "
-                   "method (padded = spectral kernel, compact = analytic "
-                   "kernel). Remove the kernel entry from the input file.");
   }
   useCompactPipeline = (strPipeline == "compact");
   vgfPadding = useCompactPipeline ? VGF_PADDING_ANALYTIC : VGF_PADDING_SPECTRAL;
