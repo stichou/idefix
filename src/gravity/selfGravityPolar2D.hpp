@@ -65,10 +65,16 @@ class SelfGravityPolar2D final : public SelfGravity {
   // (e.g. parity tests against reference implementations)
   IdefixArray3D<real> GetForceR() { return forceR; }
   IdefixArray3D<real> GetForcePhi() { return forcePhi; }
+  IdefixArray3D<real> GetForceIndR() { return forceIndR; }
+  IdefixArray3D<real> GetForceIndPhi() { return forceIndPhi; }
 
  private:
   void CheckCompatibility();
   void BuildForceKernels();
+  real ComputeMeanAspectRatio();
+  void BackwardComponent(const IdefixArray3D<complex> &pencil,
+                         const IdefixArray3D<real> &forcePad,
+                         const IdefixArray3D<real> &force);
 
   std::unique_ptr<LocalFft> fftPhi;     ///< phi r2c on the compact slab
   std::unique_ptr<LocalFft> fftPhiPad;  ///< phi r2c on the padded slab
@@ -97,6 +103,9 @@ class SelfGravityPolar2D final : public SelfGravity {
   // Padded ky pencils: (1, ky_loc, 2*Nr) complex, full log-r per rank
   IdefixArray3D<complex> rhoX;    ///< radial force component
   IdefixArray3D<complex> rhoX2;   ///< azimuthal force component
+  // Indirect-term pencils (allocated only when the indirect term is on)
+  IdefixArray3D<complex> rhoX3;
+  IdefixArray3D<complex> rhoX4;
   // Compact pencil (1, ky_loc, Nr) - the transpose target on the way in;
   // wrapped pencil (1, ky_loc, Nr) - the transpose source on the way out.
   // Only allocated at nproc > 1 (the one-rank path uses local copies).
@@ -108,13 +117,27 @@ class SelfGravityPolar2D final : public SelfGravity {
   // The force components on the ghost-padded grid
   IdefixArray3D<real> forceR;
   IdefixArray3D<real> forcePhi;
+  // Indirect-term force components (allocated only when enabled)
+  IdefixArray3D<real> forceIndR;
+  IdefixArray3D<real> forceIndPhi;
+  IdefixArray3D<real> forcePadIndR;
+  IdefixArray3D<real> forcePadIndPhi;
 
-  // Force-kernel transforms on the pencil layout, one per component
+  // Force-kernel transforms on the pencil layout, one per component;
+  // the indirect-term kernels (allocated only when enabled) are uniform
+  // softening kernels: all the physics reduces to the scalar prefactor
+  // Lambda = sqrt(2) d/pi L(d^2/4) with d = 1/h (constant)
   IdefixArray3D<complex> kernelRhat;
   IdefixArray3D<complex> kernelPhihat;
+  IdefixArray3D<complex> kernelIndRhat;
+  IdefixArray3D<complex> kernelIndPhihat;
 
   KernelType kernelType{BESSEL};
-  real aspectRatio{0.0};  ///< disc aspect ratio H/r used by the kernels
+  real aspectRatio{0.0};        ///< disc aspect ratio H/r used by the kernels
+  real aspectRatioKernel{0.0};  ///< the aspect ratio the kernels were built with
+  bool indirectTerm{false};     ///< include the indirect force
+  int kernelUpdateSteps{0};    ///< rebuild the kernels every n solves (0: never)
+  int64_t solveCount{0};       ///< number of SolvePoisson calls
   real sbS{0.0};           ///< shear rate (unused; from [Hydro] shearingBox)
 
   int nrLoc{0};    ///< local radial cell count

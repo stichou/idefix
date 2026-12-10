@@ -68,6 +68,21 @@ void SelfGravityPolar2D::Init(Input &input, DataBlock *datain) {
     IDEFIX_ERROR("SelfGravityPolar2D: [SelfGravity] aspectRatio must be "
                  "strictly positive.");
   }
+  indirectTerm = input.GetOrSet<bool>("SelfGravity","indirectTerm",0,false);
+  kernelUpdateSteps = input.GetOrSet<int>("SelfGravity","kernelUpdate",0,0);
+  if(kernelUpdateSteps < 0) {
+    IDEFIX_ERROR("SelfGravityPolar2D: [SelfGravity] kernelUpdate must be "
+                 "positive (the number of solves between kernel updates).");
+  }
+  #ifdef ISOTHERMAL
+  if(kernelUpdateSteps > 0) {
+    IDEFIX_ERROR("SelfGravityPolar2D: [SelfGravity] kernelUpdate requires "
+                 "the mean aspect ratio of the flow, computed from the gas "
+                 "pressure; it is unavailable with the isothermal EOS. Use "
+                 "a fixed aspectRatio (kernelUpdate = 0) or a thermal-energy "
+                 "equation of state.");
+  }
+  #endif
 
   // Layout of the padded pipeline. The transposes write the compact data at
   // the head of the padded buffers, so the physical cells and the wrapped
@@ -111,6 +126,21 @@ void SelfGravityPolar2D::Init(Input &input, DataBlock *datain) {
                                data->np_tot[JDIR], data->np_tot[IDIR]);
   forcePhi = IdefixArray3D<real>("SGP2D_ForcePhi", data->np_tot[KDIR],
                                  data->np_tot[JDIR], data->np_tot[IDIR]);
+  if(indirectTerm) {
+    rhoX3 = IdefixArray3D<complex>("SGP2D_RhoX3", nz, kyLocal, 2*nR);
+    rhoX4 = IdefixArray3D<complex>("SGP2D_RhoX4", nz, kyLocal, 2*nR);
+    kernelIndRhat = IdefixArray3D<complex>("SGP2D_KernelIndR", nz, kyLocal,
+                                          2*nR);
+    kernelIndPhihat = IdefixArray3D<complex>("SGP2D_KernelIndPhi", nz,
+                                             kyLocal, 2*nR);
+    forcePadIndR = IdefixArray3D<real>("SGP2D_ForcePadIndR", nz, nPhi, nrLoc);
+    forcePadIndPhi = IdefixArray3D<real>("SGP2D_ForcePadIndPhi", nz, nPhi,
+                                         nrLoc);
+    forceIndR = IdefixArray3D<real>("SGP2D_ForceIndR", data->np_tot[KDIR],
+                                   data->np_tot[JDIR], data->np_tot[IDIR]);
+    forceIndPhi = IdefixArray3D<real>("SGP2D_ForceIndPhi", data->np_tot[KDIR],
+                                      data->np_tot[JDIR], data->np_tot[IDIR]);
+  }
 
   // Transforms: phi r2c on the compact slab, phi r2c/c2r on the padded slab,
   // padded log-r c2c on the pencil
@@ -157,6 +187,7 @@ void SelfGravityPolar2D::Init(Input &input, DataBlock *datain) {
   // The force kernels, replicated on every rank
   kernelRhat = IdefixArray3D<complex>("SGP2D_KernelR", nz, kyLocal, 2*nR);
   kernelPhihat = IdefixArray3D<complex>("SGP2D_KernelPhi", nz, kyLocal, 2*nR);
+  aspectRatioKernel = aspectRatio;
   BuildForceKernels();
 
   idfx::popRegion();
@@ -233,7 +264,7 @@ void SelfGravityPolar2D::BuildForceKernels() {
   const real lnRatio = log(grid->xend[IDIR]/grid->xbeg[IDIR])/nR;
   const real dxFFT = 2.0*sinh(0.5*lnRatio);   // ratio^{1/2} - ratio^{-1/2}
   const real dphi = (grid->xend[JDIR]-grid->xbeg[JDIR])/nPhi;
-  const real h2 = aspectRatio*aspectRatio;
+  const real h2 = aspectRatioKernel*aspectRatioKernel;
 
   // Host build of the global tables
   Kokkos::View<real**, Kokkos::HostSpace> kR("kR", nPhi, nPad);
@@ -259,14 +290,41 @@ void SelfGravityPolar2D::BuildForceKernels() {
     }
   }
 
+  // The indirect-term kernels: under the uniform softening d = 1/h all the
+  // radial structure of the force integrals collapses into the scalar
+  // prefactor (sqrt(2) d/pi L(d^2/4), see the indirect-term derivation),
+  // so the tables are pure cos/sin patterns times the quadrature measure -
+  // transformed with the FFT (not their analytic delta-mode expression) so
+  // they stay discretisation-consistent with the density transform.
+  Kokkos::View<real**, Kokkos::HostSpace> kIndR, kIndPhi;
+  if(indirectTerm) {
+    kIndR = Kokkos::View<real**, Kokkos::HostSpace>("kIndR", nPhi, nPad);
+    kIndPhi = Kokkos::View<real**, Kokkos::HostSpace>("kIndPhi", nPhi, nPad);
+    const real dInd = 1.0/aspectRatioKernel;
+    const real xAuxInd = dInd*dInd/4.0;
+    const real LsgInd = ComputeLsg(xAuxInd);
+    const real KsgInd = dInd/M_PI * LsgInd;
+    for(int j = 0; j < nPhi; j++) {
+      const real ds = dxFFT*dphi;
+      for(int i = 0; i < nPad; i++) {
+        kIndR(j,i) = -sqrt(2.0)*KsgInd*cos(j*dphi)*ds;
+        kIndPhi(j,i) = sqrt(2.0)*KsgInd*sin(j*dphi)*ds;
+      }
+    }
+  }
+
   // Push each table's local slice through the padded forward chain
   auto rhoPadMirror = Kokkos::create_mirror_view(rhoPad);
-  for(int which = 0; which < 2; which++) {
+  const int nTables = indirectTerm ? 4 : 2;
+  for(int which = 0; which < nTables; which++) {
     for(int k = 0; k < nz; k++) {
       for(int j = 0; j < nPhi; j++) {
         for(int i = 0; i < nPadLoc; i++) {
-          rhoPadMirror(k,j,i) = (which == 0) ? kR(j, 2*xoff + i)
-                                             : kPhi(j, 2*xoff + i);
+          const real val = (which == 0) ? kR(j, 2*xoff + i)
+                         : (which == 1) ? kPhi(j, 2*xoff + i)
+                         : (which == 2) ? kIndR(j, 2*xoff + i)
+                                        : kIndPhi(j, 2*xoff + i);
+          rhoPadMirror(k,j,i) = val;
         }
       }
     }
@@ -274,7 +332,10 @@ void SelfGravityPolar2D::BuildForceKernels() {
     fftPhiPad->Forward(rhoPad, rhoYPad);
     if(transposePad) transposePad->Forward(rhoYPad, rhoX);
     fftR->Forward(rhoX, rhoX);
-    IdefixArray3D<complex> khat = (which == 0) ? kernelRhat : kernelPhihat;
+    IdefixArray3D<complex> khat = (which == 0) ? kernelRhat
+                       : (which == 1) ? kernelPhihat
+                       : (which == 2) ? kernelIndRhat
+                                      : kernelIndPhihat;
     IdefixArray3D<complex> rX = rhoX;
     idefix_for("SGP2D_KernelCopy", 0, nz, 0, kyLocal, 0, nPad,
       KOKKOS_LAMBDA(int k, int j, int i) {
@@ -293,6 +354,19 @@ void SelfGravityPolar2D::SolvePoisson() {
   const int nz = data->np_int[KDIR];
   const int nPad = 2*nR;
   const int xoff = data->gbeg[IDIR] - data->nghost[IDIR];
+
+  // Kernel update: every kernelUpdateSteps solves, recompute the mean
+  // aspect ratio of the flow and rebuild the kernels if it drifted by more
+  // than the tolerance. The first build (in Init) used the input aspectRatio.
+  solveCount++;
+  if(kernelUpdateSteps > 0
+     && solveCount % static_cast<int64_t>(kernelUpdateSteps) == 0) {
+    const real hNew = ComputeMeanAspectRatio();
+    if(fabs(hNew - aspectRatioKernel) > 1e-3*aspectRatioKernel) {
+      aspectRatioKernel = hNew;
+      BuildForceKernels();
+    }
+  }
 
   // --- 1. Pack the active density into the compact slab
   IdefixArray4D<real> Vc = data->hydro->Vc;
@@ -341,77 +415,131 @@ void SelfGravityPolar2D::SolvePoisson() {
     IdefixArray3D<complex> kR = kernelRhat;
     IdefixArray3D<complex> kPhi = kernelPhihat;
     const real gravCst = data->gravity->gravCst;
-    idefix_for("SGP2D_KernelProduct", 0, nz, 0, kyLocal, 0, nPad,
-      KOKKOS_LAMBDA(int k, int j, int i) {
-        const complex s = rX(k,j,i);
-        rX(k,j,i) = -gravCst*kR(k,j,i)*s;
-        rX2(k,j,i) = -gravCst*kPhi(k,j,i)*s;
-      });
+    if(indirectTerm) {
+      // Sigma_hat is shared by all four products (the indirect term comes
+      // at no extra forward cost); each component gets its own pencil.
+      IdefixArray3D<complex> rX3 = rhoX3;
+      IdefixArray3D<complex> rX4 = rhoX4;
+      IdefixArray3D<complex> kIR = kernelIndRhat;
+      IdefixArray3D<complex> kIPhi = kernelIndPhihat;
+      idefix_for("SGP2D_KernelProductInd", 0, nz, 0, kyLocal, 0, nPad,
+        KOKKOS_LAMBDA(int k, int j, int i) {
+          const complex s = rX(k,j,i);
+          rX(k,j,i) = -gravCst*kR(k,j,i)*s;
+          rX2(k,j,i) = -gravCst*kPhi(k,j,i)*s;
+          rX3(k,j,i) = -gravCst*kIR(k,j,i)*s;
+          rX4(k,j,i) = -gravCst*kIPhi(k,j,i)*s;
+        });
+    } else {
+      idefix_for("SGP2D_KernelProduct", 0, nz, 0, kyLocal, 0, nPad,
+        KOKKOS_LAMBDA(int k, int j, int i) {
+          const complex s = rX(k,j,i);
+          rX(k,j,i) = -gravCst*kR(k,j,i)*s;
+          rX2(k,j,i) = -gravCst*kPhi(k,j,i)*s;
+        });
+    }
   }
 
-  // --- 6. Backward chain: log-r inverse (in place), transpose back to the
-  // padded spectral slab (an alias at one rank), phi inverse onto the
-  // padded real slab.
-  fftR->Backward(rhoX, rhoX, 1.0/nPad);
+  // --- 6+7. Backward chain and extraction, one component at a time
+  BackwardComponent(rhoX, forcePadR, forceR);
+  BackwardComponent(rhoX2, forcePadPhi, forcePhi);
+  if(indirectTerm) {
+    BackwardComponent(rhoX3, forcePadIndR, forceIndR);
+    BackwardComponent(rhoX4, forcePadIndPhi, forceIndPhi);
+  }
+
+  elapsedTime += timer.seconds();
+  idfx::popRegion();
+}
+
+// The backward chain of one force component: log-r inverse (in place),
+// to the wrapped spectral window (a local wrap-copy plus the reshape at
+// nproc > 1; a single strided copy at one rank), phi inverse onto the
+// wrapped real slab, then the extraction onto the physical cells (the
+// wrapped window holds exactly this rank's own cells, so the extraction
+// is the identity ordinal map).
+void SelfGravityPolar2D::BackwardComponent(const IdefixArray3D<complex> &pencil,
+                                           const IdefixArray3D<real> &forcePad,
+                                           const IdefixArray3D<real> &force) {
+  idfx::pushRegion("SelfGravityPolar2D::BackwardComponent");
+  const int nz = data->np_int[KDIR];
+  const int nPad = 2*nR;
+
+  fftR->Backward(pencil, pencil, 1.0/nPad);
   if(transposeWrap) {
     // Local wrap-copy into the wrapped pencil, then the reshape to the
     // wrapped spectral window (the slab layout, ready for the phi inverse)
-    IdefixArray3D<complex> rX = rhoX;
+    const IdefixArray3D<complex> rX = pencil;
     IdefixArray3D<complex> rXW = rhoXW;
-    idefix_for("SGP2D_WrapCopyR", 0, nz, 0, kyLocal, 0, nR,
+    idefix_for("SGP2D_WrapCopy", 0, nz, 0, kyLocal, 0, nR,
       KOKKOS_LAMBDA(int k, int j, int i) {
         rXW(k,j,i) = rX(k,j,i+nR);
       });
     transposeWrap->Forward(rhoXW, rhoYWrap);
   } else {
     // One rank: the wrapped window is the pencil's upper half
-    IdefixArray3D<complex> rX = rhoX;
+    const IdefixArray3D<complex> rX = pencil;
     IdefixArray3D<complex> rW = rhoYWrap;
-    idefix_for("SGP2D_WrapCopyR", 0, nz, 0, nPhiH, 0, nR,
+    idefix_for("SGP2D_WrapCopy", 0, nz, 0, nPhiH, 0, nR,
       KOKKOS_LAMBDA(int k, int j, int i) {
         rW(k,j,i) = rX(k,j,i+nR);
       });
   }
-  fftPhiPadInv->Backward(rhoYWrap, forcePadR, 1.0/nPhi);
-  fftR->Backward(rhoX2, rhoX2, 1.0/nPad);
-  if(transposeWrap) {
-    IdefixArray3D<complex> rX2 = rhoX2;
-    IdefixArray3D<complex> rXW = rhoXW;
-    idefix_for("SGP2D_WrapCopyPhi", 0, nz, 0, kyLocal, 0, nR,
-      KOKKOS_LAMBDA(int k, int j, int i) {
-        rXW(k,j,i) = rX2(k,j,i+nR);
-      });
-    transposeWrap->Forward(rhoXW, rhoYWrap);
-  } else {
-    IdefixArray3D<complex> rX2 = rhoX2;
-    IdefixArray3D<complex> rW = rhoYWrap;
-    idefix_for("SGP2D_WrapCopyPhi", 0, nz, 0, nPhiH, 0, nR,
-      KOKKOS_LAMBDA(int k, int j, int i) {
-        rW(k,j,i) = rX2(k,j,i+nR);
-      });
-  }
-  fftPhiPadInv->Backward(rhoYWrap, forcePadPhi, 1.0/nPhi);
+  fftPhiPadInv->Backward(rhoYWrap, forcePad, 1.0/nPhi);
 
-  // --- 7. Extract the wrapped half [Nr, 2Nr) onto the physical cells. The
-  // physical global cell xoff+m maps to the padded index nR+xoff+m, which
-  // lies inside the local padded slab [2*xoff, 2*xoff+2*Nr_loc) since
-  // xoff + Nr_loc <= nR: the local index is m + nR - xoff.
-  IdefixArray3D<real> fR = forceR;
-  IdefixArray3D<real> fPhi = forcePhi;
-  IdefixArray3D<real> fpR = forcePadR;
-  IdefixArray3D<real> fpPhi = forcePadPhi;
-  idefix_for("SGP2D_UnpackForce", data->beg[KDIR], data->end[KDIR],
-                                  data->beg[JDIR], data->end[JDIR],
-                                  data->beg[IDIR], data->end[IDIR],
+  // Extraction: force(k,j,i) = forcePad(k-begK, j-begJ, i-begI)
+  const IdefixArray3D<real> fp = forcePad;
+  const IdefixArray3D<real> f = force;
+  const int bK = data->beg[KDIR];
+  const int bJ = data->beg[JDIR];
+  const int bI = data->beg[IDIR];
+  idefix_for("SGP2D_UnpackForce", bK, data->end[KDIR], bJ, data->end[JDIR],
+                                  bI, data->end[IDIR],
     KOKKOS_LAMBDA(int k, int j, int i) {
-      const int m = i - data->beg[IDIR];
-      const int jLoc = j - data->beg[JDIR];
-      fR(k, j, i) = fpR(k - data->beg[KDIR], jLoc, m);
-      fPhi(k, j, i) = fpPhi(k - data->beg[KDIR], jLoc, m);
+      f(k, j, i) = fp(k - bK, j - bJ, i - bI);
     });
-
-  elapsedTime += timer.seconds();
   idfx::popRegion();
+}
+
+// The mean aspect ratio of the flow: the count-harmonic mean of
+// h = cs/(Omega_K r) over all active cells. Both the sum of 1/h and the
+// cell count are reduced across all ranks: the mean must be a global
+// quantity, identical for every decomposition (the reference
+// implementation reduced locally, which is only correct on one rank).
+real SelfGravityPolar2D::ComputeMeanAspectRatio() {
+  #ifdef ISOTHERMAL
+  IDEFIX_ERROR("SelfGravityPolar2D: the mean aspect ratio requires the gas "
+               "pressure; unavailable with the isothermal EOS.");
+  return aspectRatio;
+  #else
+  IdefixArray4D<real> Vc = data->hydro->Vc;
+  IdefixArray1D<real> r = data->x[IDIR];
+  const int nI = data->np_int[IDIR];
+  const int nJ = data->np_int[JDIR];
+  const int nK = data->np_int[KDIR];
+  const int bI = data->beg[IDIR];
+  const int bJ = data->beg[JDIR];
+  const int bK = data->beg[KDIR];
+  real invHSum = 0.0;
+  Kokkos::parallel_reduce("SGP2D_MeanAspectRatio", nI*nJ*nK,
+    KOKKOS_LAMBDA(const int& idx, real& lsum) {
+      const int i = idx % nI;
+      const int j = (idx / nI) % nJ;
+      const int k = idx / (nI*nJ);
+      const real R = r(i + bI);
+      const real omegaK = pow(R, -1.5);
+      const real cs = sqrt(Vc(PRS, k+bK, j+bJ, i+bI)/Vc(RHO, k+bK, j+bJ, i+bI));
+      lsum += omegaK*R/cs;   // 1/h at this cell
+    }, Kokkos::Sum<real>(invHSum));
+  real cellCount = static_cast<real>(nI*nJ*nK);
+  #ifdef WITH_MPI
+  real reduceBuf[2] = {invHSum, cellCount};
+  MPI_Allreduce(MPI_IN_PLACE, reduceBuf, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  invHSum = reduceBuf[0];
+  cellCount = reduceBuf[1];
+  #endif
+  return cellCount/invHSum;
+  #endif
 }
 
 void SelfGravityPolar2D::AddSelfGravityPotential(IdefixArray3D<real> &) {
@@ -429,12 +557,19 @@ void SelfGravityPolar2D::AddSelfGravityForce(IdefixArray4D<real> &bodyForce) {
   IdefixArray4D<real> bf = bodyForce;
   IdefixArray3D<real> fR = forceR;
   IdefixArray3D<real> fPhi = forcePhi;
+  IdefixArray3D<real> fIR = forceIndR;
+  IdefixArray3D<real> fIPhi = forceIndPhi;
+  const bool useInd = indirectTerm;
   idefix_for("SGP2D_AddForce", data->beg[KDIR], data->end[KDIR],
                                 data->beg[JDIR], data->end[JDIR],
                                 data->beg[IDIR], data->end[IDIR],
     KOKKOS_LAMBDA(int k, int j, int i) {
       bf(IDIR, k, j, i) += fR(k, j, i);
       bf(JDIR, k, j, i) += fPhi(k, j, i);
+      if(useInd) {
+        bf(IDIR, k, j, i) += fIR(k, j, i);
+        bf(JDIR, k, j, i) += fIPhi(k, j, i);
+      }
     });
   idfx::popRegion();
 }
@@ -445,6 +580,14 @@ void SelfGravityPolar2D::ShowConfig() {
              << "convolution, body force output)." << std::endl;
   idfx::cout << "SelfGravityPolar2D: Bessel force kernel with aspectRatio = "
              << aspectRatio << " (H/r)." << std::endl;
+  if(indirectTerm) {
+    idfx::cout << "SelfGravityPolar2D: indirect term enabled." << std::endl;
+  }
+  if(kernelUpdateSteps > 0) {
+    idfx::cout << "SelfGravityPolar2D: kernels updated every "
+               << kernelUpdateSteps << " solves (mean aspect ratio of the "
+               << "flow, rebuild tolerance 1e-3)." << std::endl;
+  }
   if(skipSelfGravity > 1) {
     idfx::cout << "SelfGravityPolar2D: self-gravity forces will be updated "
                << "every " << skipSelfGravity << " cycles." << std::endl;

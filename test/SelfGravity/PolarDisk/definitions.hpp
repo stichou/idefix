@@ -17,6 +17,5 @@
 #define     DIMENSIONS     2
 
 #define     GEOMETRY       POLAR
-#define     ISOTHERMAL
 // Order of the scheme. 1=donnor cell, 2= linear reconstruction
 #define     ORDER           2
