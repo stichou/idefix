@@ -92,11 +92,6 @@ Gravity::Gravity(Input &input, DataBlock *datain) {
                                 data->np_tot[KDIR], data->np_tot[JDIR], data->np_tot[IDIR]);
     haveInitialisedPotential = true;
   }
-  if((haveBodyForce || haveSelfGravityForce) && !haveInitialisedBodyForce) {
-    bodyForceVector = IdefixArray4D<real>("Gravity_bodyForce", COMPONENTS,
-                                data->np_tot[KDIR], data->np_tot[JDIR], data->np_tot[IDIR]);
-    haveInitialisedBodyForce = true;
-  }
 
   // TODO(mauxionj): the following should consider the possibility to enable SelfGravity
   // even tought it is not explicitly asked by the user, to handle dependencies of other modules
@@ -108,10 +103,19 @@ Gravity::Gravity(Input &input, DataBlock *datain) {
   if(haveSelfGravityPotential) {
     if(!haveInitialisedSelfGravity) {
       selfGravity = SelfGravity::Create(input, this->data);
-    haveSelfGravityForce = !selfGravity->HasPotential();
+      haveSelfGravityForce = !selfGravity->HasPotential();
     }
     selfGravity->Init(input, this->data);
     haveInitialisedSelfGravity = true;
+    // Allocate the body force vector when a user body force or a
+    // force-based self-gravity solver requires it (the flag is only known
+    // after the factory call above)
+    if((haveBodyForce || haveSelfGravityForce) && !haveInitialisedBodyForce) {
+      bodyForceVector = IdefixArray4D<real>("Gravity_bodyForce", COMPONENTS,
+                                  data->np_tot[KDIR], data->np_tot[JDIR],
+                                  data->np_tot[IDIR]);
+      haveInitialisedBodyForce = true;
+    }
   }
 
   this->skipGravity = input.GetOrSet<int>("Gravity","skip",0,1);
@@ -157,6 +161,11 @@ void Gravity::ShowConfig() {
 // This function compute the gravitational field, using both body force and potential
 void Gravity::ComputeGravity(int stepNumber) {
   idfx::pushRegion("Gravity::ComputeGravity");
+  if(haveSelfGravityForce) {
+    // The force-based self-gravity solver accumulates into the body force
+    // vector: start each step from zero, before anything writes to it.
+    Kokkos::deep_copy(bodyForceVector, 0.0);
+  }
   if(havePotential) {
     if(haveUserDefPotential) {
       if(gravPotentialFunc == nullptr) {
@@ -188,11 +197,6 @@ void Gravity::ComputeGravity(int stepNumber) {
         selfGravity->AddSelfGravityForce(bodyForceVector);
       }
     }
-  }
-  if(haveSelfGravityForce) {
-    // The force-based self-gravity solver accumulates into the body force
-    // vector: start each step from zero.
-    Kokkos::deep_copy(bodyForceVector, 0.0);
   }
   if(haveBodyForce) {
     // When bodyforce is enabled, it has to be a userdefined function, enrolled previously

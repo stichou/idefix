@@ -21,6 +21,7 @@
 #include "selfGravityFFT.hpp"
 #include "selfGravityShearingBox2D.hpp"
 #include "selfGravityShearingBox3D.hpp"
+#include "selfGravityPolar2D.hpp"
 #endif
 
 std::unique_ptr<SelfGravity> SelfGravity::Create(Input &input, DataBlock *data) {
@@ -32,6 +33,13 @@ std::unique_ptr<SelfGravity> SelfGravity::Create(Input &input, DataBlock *data) 
     ptr = std::make_unique<SelfGravityShearingBox3D>();
     #else
     IDEFIX_ERROR("[SelfGravity]: FFTShearingBox3D solver requested but "
+                 "Idefix was not compiled with heFFTe support (Idefix_HEFFTE).");
+    #endif
+  } else if(strSolver == "FFTPolarDisk2D") {
+    #ifdef WITH_HEFFTE
+    ptr = std::make_unique<SelfGravityPolar2D>();
+    #else
+    IDEFIX_ERROR("[SelfGravity]: FFTPolarDisk2D solver requested but "
                  "Idefix was not compiled with heFFTe support (Idefix_HEFFTE).");
     #endif
   } else if(strSolver == "FFTShearingBox2D") {
@@ -57,7 +65,7 @@ std::unique_ptr<SelfGravity> SelfGravity::Create(Input &input, DataBlock *data) 
     msg << "SelfGravity: Unknown solver \"" << strSolver << "\". "
         << "Use \"Jacobi\", \"BICGSTAB\", \"PBICGSTAB\", \"CG\", \"PCG\", "
         << "\"MINRES\", \"PMINRES\", \"FFT\", \"FFTShearingBox2D\", "
-        << "\"FFTShearingBox3D\".";
+        << "\"FFTShearingBox3D\", \"FFTPolarDisk2D\".";
     IDEFIX_ERROR(msg);
   }
   return ptr;
