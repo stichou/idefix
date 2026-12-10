@@ -63,6 +63,91 @@ set in a dedicated ``[SelfGravity]`` block:
 +----------------+-------------------------+---------------------------------------------------------------------------------------------+
 
 
+Spectral solvers
+----------------
+
+Besides the iterative solvers, the module provides spectral (FFT-based) solvers built on
+the `heFFTe <https://mdsdk.github.io/heFFTe>`_ library. They are enabled at build time with
+the ``Idefix_HEFFTE`` CMake option (heFFTe requires MPI at build time, but the solvers also
+work on a single rank), and selected with the ``solver`` entry of the ``[SelfGravity]`` block.
+All spectral solvers are fully parallelised (CPU and GPU) and produce bitwise-identical
+results across all supported domain decompositions.
+
++-------------------+-------------------------------------------------------------------------------+
+| solver            | Method                                                                        |
++===================+===============================================================================+
+| ``FFT``           | Periodic Cartesian grid, any dimensionality. The potential is obtained by     |
+|                   | multiplying the density transform by :math:`-1/k^2`.                          |
++-------------------+-------------------------------------------------------------------------------+
+| ``FFTShearingBox2D`` | 2D shearing box (razor-thin or Bessel kernel, see below).                  |
++-------------------+-------------------------------------------------------------------------------+
+| ``FFTShearingBox3D`` | 3D shearing box with vertical vacuum boundary conditions                   |
+|                   | (the VGF-HybridBC method of Rendon Restrepo & Gressel 2026, A&A 706, A65).   |
++-------------------+-------------------------------------------------------------------------------+
+| ``FFTPolarDisk2D`` | 2D polar disc: the log-polar Bessel-kernel solver, computing a body force   |
+|                   | (no potential). See below.                                                    |
++-------------------+-------------------------------------------------------------------------------+
+
+The shearing-box solvers handle the shear exactly through spectral phases (SAFI): the
+azimuthal spectrum of each radial (or x) column is phase-shifted while the other direction
+is still real, and the kernel is applied at the sheared in-plane wave number
+:math:`k_x \to k_x - \dot\gamma\,k_y`. This makes the pairing between the field shift and the
+kernel exact at all shear phases, including after arbitrarily many shear wraps, with no
+remap interpolation anywhere.
+
+``FFTShearingBox2D`` options: ``kernel`` (``razor`` or ``razor-thin``, or ``bessel``),
+``scaleHeight`` (the disc scale height, mandatory), ``lambda`` (the softening length,
+mandatory for ``razor``, must be smaller than the scale height) or ``eta`` (mandatory for
+``bessel``). It requires the azimuthal direction to be local: use ``-dec n 1`` with
+:math:`n \leq N_y/2+1`. The recommended layout splits X1 only.
+
+``FFTShearingBox3D`` options: ``pipeline`` (``padded``, the default, or ``compact``). The
+``padded`` pipeline is the historical method: one distributed transform of the quadrupled
+(:math:`4N_z`) grid with the spectral kernel of eq. 14 of Rendon Restrepo & Gressel (2026)
+- the exact weights of the discrete problem; it requires ``nproc(X3) = 1``. The ``compact``
+pipeline operates on the unpadded grid with pencil transposes and the analytic kernel on
+the doubled (:math:`2N_z`) grid: the raw convolution is the midpoint quadrature of the
+box-restricted integral, raised to clean 4th order by the kink correction
+(:math:`+h_z^2/12\,4\pi G\,\rho`, applied once in real space) and the Euler-Maclaurin
+boundary correction (:math:`+h_z^2/24\,4\pi G\,[f'(b)-f'(a)]` per horizontal mode); it
+supports any ``-dec n 1 p`` with :math:`nproc(X2) = 1`, including the recommended
+single-transpose layout ``-dec 1 1 n``.
+
+``FFTPolarDisk2D``: the spectral self-gravity of a 2D disc on a logarithmically spaced
+polar grid, as a body force - the force kernels of Rendon Restrepo et al. (2026, A&A 706,
+A279) are convolved with the surface density in the variables
+:math:`(\ln r, \varphi)`, the radial direction being zero-padded to :math:`2N_r` so the
+cyclic FFT convolution recovers the linear one. Options:
+
++----------------+-------------+------------------------------------------------------------------------------+
+| Entry name     | Type        | Comment                                                                      |
++================+=============+==============================================================================+
+| kernel         | string      | The force kernel prescription. ``bessel`` (the default) is implemented;      |
+|                |             | ``razor-thin`` and ``smoothing`` are reserved slots.                         |
++----------------+-------------+------------------------------------------------------------------------------+
+| aspectRatio    | real        | The disc aspect ratio :math:`H/r` used by the kernels. Mandatory.           |
++----------------+-------------+------------------------------------------------------------------------------+
+| indirectTerm   | bool        | Include the indirect force (the acceleration of the coordinate frame),      |
+|                |             | computed in the same spectral stage at no extra forward cost. Default false. |
++----------------+-------------+------------------------------------------------------------------------------+
+| kernelUpdate   | int         | Rebuild the kernels every n solves from the mean aspect ratio of the flow    |
+|                |             | (reduced across all ranks), when it drifts by more than 0.1%. Requires the   |
+|                |             | thermal-energy equation of state. Default 0 (build once from aspectRatio).  |
++----------------+-------------+------------------------------------------------------------------------------+
+
+The solver requires ``-dec n 1`` with :math:`n \leq N_\varphi/2+1` and a genuinely
+logarithmic radial grid (constant :math:`r_{i+1}/r_i`, verified at start-up). Since it
+produces a force rather than a potential, the gravitational work term
+:math:`\rho\,\mathbf{v}\cdot\mathbf{f}` enters the energy equation automatically through
+the body-force machinery, and no self-gravity boundary condition is needed.
+
+The spectral solvers are validated by the ``SelfGravity`` test suite: ``ShearingWave``
+(the linear shearing wave and the exact eigenmode response),
+``GaussianMixedBC`` and ``VerticalGaussian`` (the vertical vacuum boundary conditions),
+``ExponentialDisk`` (the razor-thin limit of the Bessel kernel against the analytic
+exponential disc force of Freeman 1970) and ``PolarGI`` (the gravitational instability
+machinery; its smoke variant runs in the suite, the production run is manual).
+
 Boundary conditions on self-gravitating potential
 --------------------------------------------------
 

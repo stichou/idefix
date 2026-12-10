@@ -57,6 +57,15 @@ void SelfGravityPolar2D::Init(Input &input, DataBlock *datain) {
   std::string strKernel = input.GetOrSet<std::string>("SelfGravity","kernel",0,"bessel");
   if(strKernel == "bessel") {
     kernelType = BESSEL;
+  } else if(strKernel == "razor-thin" || strKernel == "razor") {
+    IDEFIX_ERROR("SelfGravityPolar2D: the razor-thin kernel prescription "
+                 "is a reserved slot and not implemented yet; use "
+                 "\"bessel\" with a small aspectRatio for a near "
+                 "razor-thin disc.");
+  } else if(strKernel == "smoothing") {
+    IDEFIX_ERROR("SelfGravityPolar2D: the smoothing-length kernel "
+                 "prescription is a reserved slot and not implemented "
+                 "yet; use \"bessel\".");
   } else {
     std::stringstream msg;
     msg << "SelfGravityPolar2D: unknown [SelfGravity] kernel \"" << strKernel

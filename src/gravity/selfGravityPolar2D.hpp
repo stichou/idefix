@@ -50,8 +50,14 @@
 // transform is exactly consistent with the density transform.
 class SelfGravityPolar2D final : public SelfGravity {
  public:
-  // The force kernel prescription (the [SelfGravity] kernel option)
-  enum KernelType { BESSEL };
+  // The force kernel prescription (the [SelfGravity] kernel option). The
+  // Bessel kernel of Rendon Restrepo et al. (2026) is implemented; the
+  // razor-thin and smoothing-length prescriptions are reserved slots
+  // (see the kernel option parsing): adding one is a matter of extending
+  // the enum and the kernel build in BuildForceKernels - the pipeline,
+  // the indirect term and the update machinery are
+  // prescription-independent.
+  enum KernelType { BESSEL, RAZOR_THIN, SMOOTHING };
 
   void Init(Input &, DataBlock *) override;
   void ShowConfig() override;
