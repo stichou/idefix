@@ -14,7 +14,9 @@
 
 #include "idefix.hpp"
 #include "setup.hpp"
+#ifdef WITH_HEFFTE  // the FFTPolarDisk2D solver exists only with heFFTe
 #include "selfGravityPolar2D.hpp"
+#endif
 
 // The gravitational instability (GI) test, ported from the
 // gravitySpectral2D branch (test/SelfGravity/BesselKernel): a
@@ -124,12 +126,20 @@ void Setup::InitFlow(DataBlock &data) {
   d.SyncToDevice();
 
   /* Compute the self-gravity forces once at t=0 (through the solver), so
-     that the initial azimuthal velocity is at centrifugal equilibrium */
+     that the initial azimuthal velocity is at centrifugal equilibrium.
+     Without heFFTe the solver cannot exist: fall back to the rotational
+     support only (the test requires heFFTe anyway). */
+#ifdef WITH_HEFFTE
   data.gravity->selfGravity->SolvePoisson();
   auto *solver = dynamic_cast<SelfGravityPolar2D *>(data.gravity->selfGravity.get());
   IdefixArray3D<real> forceR = solver->GetForceR();
   auto fR_host = Kokkos::create_mirror_view(forceR);
   Kokkos::deep_copy(fR_host, forceR);
+#else
+  Kokkos::View<real***, Kokkos::HostSpace> fR_host("fR0", d.np_tot[KDIR],
+                                                   d.np_tot[JDIR],
+                                                   d.np_tot[IDIR]);
+#endif
 
   /* Update velocity profile to be at centrifugal equilibrium */
   for(int k = 0; k < d.np_tot[KDIR]; k++) {

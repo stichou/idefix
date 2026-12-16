@@ -42,11 +42,14 @@ Setup::Setup(Input &input, Grid &grid, DataBlock &data, Output &output) {
 void Setup::InitFlow(DataBlock &data) {
   IdefixArray4D<real> Vc = data.hydro->Vc;
   IdefixArray1D<real> r = data.x[IDIR];
+  // locals: host globals cannot be read inside device lambdas on CUDA
+  const real sigma0 = Sigma0;
+  const real rr0 = r0;
   idefix_for("InitDisk", 0, data.np_tot[KDIR], 0, data.np_tot[JDIR],
              0, data.np_tot[IDIR],
     KOKKOS_LAMBDA(int k, int j, int i) {
       const real rr = r(i);
-      Vc(RHO, k, j, i) = Sigma0*exp(-rr/r0);
+      Vc(RHO, k, j, i) = sigma0*exp(-rr/rr0);
       Vc(VX1, k, j, i) = 0.0;
       Vc(VX2, k, j, i) = 0.0;
     });

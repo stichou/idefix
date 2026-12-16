@@ -14,7 +14,9 @@
 
 #include "idefix.hpp"
 #include "setup.hpp"
+#ifdef WITH_HEFFTE  // the FFTPolarDisk2D solver exists only with heFFTe
 #include "selfGravityPolar2D.hpp"
+#endif
 
 // A smooth non-axisymmetric disc for the log-polar spectral solver test.
 
@@ -31,6 +33,7 @@ void ComputeUserVars(DataBlock &data, UserDefVariablesContainer &variables) {
                                              Kokkos::ALL(), Kokkos::ALL()));
   // The indirect force components need the solver's own arrays: reach the
   // solver through the self-gravity factory type
+#ifdef WITH_HEFFTE
   auto *solver = dynamic_cast<SelfGravityPolar2D *>(data.gravity->selfGravity.get());
   if(solver != nullptr && solver->GetForceIndR().size() > 0) {
     Kokkos::deep_copy(forceIndR, solver->GetForceIndR());
@@ -39,6 +42,10 @@ void ComputeUserVars(DataBlock &data, UserDefVariablesContainer &variables) {
     Kokkos::deep_copy(forceIndR, 0.0);
     Kokkos::deep_copy(forceIndPhi, 0.0);
   }
+#else
+  Kokkos::deep_copy(forceIndR, 0.0);
+  Kokkos::deep_copy(forceIndPhi, 0.0);
+#endif
 }
 
 Setup::Setup(Input &input, Grid &grid, DataBlock &data, Output &output) {
