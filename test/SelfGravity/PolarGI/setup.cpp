@@ -34,9 +34,11 @@ real sigma_slope{-1};
 real beta_cooling_target{-1};
 real output_vtk{-1};
 
-// Locally isothermal temperature profile (no disc flaring): cs = h r Omega_K
-KOKKOS_INLINE_FUNCTION real cs0(real r) {
-  return aspect_ratio*pow(r,-1.5)*r;
+// Locally isothermal temperature profile (no disc flaring): cs = h r Omega_K.
+// The aspect ratio is passed as an argument: a host global cannot be read
+// in device code on CUDA builds (nvcc: identifier undefined in device code).
+KOKKOS_INLINE_FUNCTION real cs0(real r, real h) {
+  return h*pow(r,-1.5)*r;
 }
 
 /* Fargo velocity = Keplerian rotation */
@@ -118,7 +120,7 @@ void Setup::InitFlow(DataBlock &data) {
         d.Vc(RHO,k,j,i) = sigma0*pow(r, sigma_slope);
         d.Vc(VX1,k,j,i) = 0.0;
         d.Vc(VX2,k,j,i) = 0.0;
-        real cs = cs0(r);
+        real cs = cs0(r, aspect_ratio);
         d.Vc(PRS,k,j,i) = d.Vc(RHO,k,j,i)*cs*cs/gamma;
       }
     }
