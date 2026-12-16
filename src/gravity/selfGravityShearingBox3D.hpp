@@ -44,11 +44,15 @@ class SelfGravityShearingBox3D final : public SelfGravity {
   // Self-gravity potential with ghost cells (for diagnostics)
   IdefixArray3D<real> GetPhi() { return phi; }
 
- private:
+  // Internal machinery, public for the nvcc extended-lambda access rule
+  // (an extended lambda referencing members cannot be enclosed in a
+  // private/protected member function on CUDA builds); treat as
+  // implementation details.
   void CheckCompatibility();
   void SetBoundaries(IdefixArray3D<real> &);
   void SolvePoissonCompact();
 
+ private:
   std::unique_ptr<HeffteFft> fft;
 
   // Compact (SAFI) pipeline: local batched transforms + a single pencil

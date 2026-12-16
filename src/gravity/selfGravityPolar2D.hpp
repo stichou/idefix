@@ -74,7 +74,13 @@ class SelfGravityPolar2D final : public SelfGravity {
   IdefixArray3D<real> GetForceIndR() { return forceIndR; }
   IdefixArray3D<real> GetForceIndPhi() { return forceIndPhi; }
 
- private:
+  // Internal machinery. These are deliberately public, not private: their
+  // bodies contain extended (__host__ __device__) lambdas referencing class
+  // members, and nvcc rejects such lambdas when the enclosing member
+  // function has private or protected access (CPU compilers accept them,
+  // which is why this only surfaces on CUDA builds). Treat them as
+  // implementation details; the only intended entries are Init and the
+  // SelfGravity interface above.
   void CheckCompatibility();
   void BuildForceKernels();
   real ComputeMeanAspectRatio();
@@ -82,6 +88,7 @@ class SelfGravityPolar2D final : public SelfGravity {
                          const IdefixArray3D<real> &forcePad,
                          const IdefixArray3D<real> &force);
 
+ private:
   std::unique_ptr<LocalFft> fftPhi;     ///< phi r2c on the compact slab
   std::unique_ptr<LocalFft> fftPhiPad;  ///< phi r2c on the padded slab
   std::unique_ptr<LocalFft> fftPhiPadInv;  ///< phi c2r on the padded slab

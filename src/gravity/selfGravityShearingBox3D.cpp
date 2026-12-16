@@ -827,12 +827,13 @@ void SelfGravityShearingBox3D::SolvePoissonCompact() {
   {
     IdefixArray3D<real> r = rhoCompact;
     const int zl = (zLocal < nz) ? zLocal : nz;
+    const int nI = data->np_int[IDIR];
     for(int k = 0; k < zl; k++) {
       double s = 0.0;
-      Kokkos::parallel_reduce("dbgpost", Kokkos::RangePolicy<>(0, ny*data->np_int[IDIR]),
+      Kokkos::parallel_reduce("dbgpost", Kokkos::RangePolicy<>(0, ny*nI),
         KOKKOS_LAMBDA(int n, double &l) {
-          const int i = n % data->np_int[IDIR];
-          const int j = n / data->np_int[IDIR];
+          const int i = n % nI;
+          const int j = n / nI;
           l += r(k, j, i);
         }, Kokkos::Sum<double>(s));
     }
@@ -942,6 +943,7 @@ void SelfGravityShearingBox3D::SolvePoisson() {
   const real L = this->alpha * Lx2;
   const real TWO_PI = 2.0*M_PI;
   const real PI4G = 4.0*M_PI*gravCst;
+  const int vgfPaddingLoc = vgfPadding;   // no implicit this in the lambda
   // Spectral kernel: eq. 14 of Rendon Restrepo & Gressel 2026, sampled at
   // the discrete kz modes of the quadrupled grid - the exact weights of the
   // discrete problem (the historical method).
@@ -962,7 +964,7 @@ idefix_for("SGSB3D_KernelFFT", 0, nloc[2], 0, nloc[1], 0, nloc[0],
       // (r2c along z): gk spans the non-negative modes only, and the
       // negative modes are reconstructed by the c2r via Hermitian symmetry
       // (the Green's function is even in kz).
-      const real kz = TWO_PI*gk/(vgfPadding*Lx2);
+      const real kz = TWO_PI*gk/(vgfPaddingLoc*Lx2);
 
       real Gk = 0.0;
       if(k2d == 0.0 && kz == 0.0) {

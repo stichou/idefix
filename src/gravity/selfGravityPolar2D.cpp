@@ -380,12 +380,14 @@ void SelfGravityPolar2D::SolvePoisson() {
   // --- 1. Pack the active density into the compact slab
   IdefixArray4D<real> Vc = data->hydro->Vc;
   IdefixArray3D<real> rhoLocal = rho;
-  idefix_for("SGP2D_PackRho", data->beg[KDIR], data->end[KDIR],
-                              data->beg[JDIR], data->end[JDIR],
-                              data->beg[IDIR], data->end[IDIR],
+  // locals (no implicit this capture inside the extended lambdas)
+  const int bK = data->beg[KDIR];
+  const int bJ = data->beg[JDIR];
+  const int bI = data->beg[IDIR];
+  idefix_for("SGP2D_PackRho", bK, data->end[KDIR], bJ, data->end[JDIR],
+                              bI, data->end[IDIR],
     KOKKOS_LAMBDA(int k, int j, int i) {
-      rhoLocal(k - data->beg[KDIR], j - data->beg[JDIR],
-               i - data->beg[IDIR]) = Vc(RHO, k, j, i);
+      rhoLocal(k - bK, j - bJ, i - bI) = Vc(RHO, k, j, i);
     });
 
   // --- 2. Local phi transform on the compact slab
@@ -399,17 +401,19 @@ void SelfGravityPolar2D::SolvePoisson() {
     transposeC->Forward(rhoY, rhoXC);
     IdefixArray3D<complex> rXC = rhoXC;
     IdefixArray3D<complex> rX = rhoX;
+    const int nRLoc = nR;
     idefix_for("SGP2D_PadCopy", 0, nz, 0, kyLocal, 0, nPad,
       KOKKOS_LAMBDA(int k, int j, int i) {
-        rX(k,j,i) = (i < nR) ? rXC(k,j,i) : complex(0.0, 0.0);
+        rX(k,j,i) = (i < nRLoc) ? rXC(k,j,i) : complex(0.0, 0.0);
       });
   } else {
     // One rank: local pad-copy from the spectral slab into the pencil
     IdefixArray3D<complex> rY = rhoY;
     IdefixArray3D<complex> rX = rhoX;
+    const int nRLoc = nR;
     idefix_for("SGP2D_PadCopy", 0, nz, 0, nPhiH, 0, nPad,
       KOKKOS_LAMBDA(int k, int j, int i) {
-        rX(k,j,i) = (i < nR) ? rY(k,j,i) : complex(0.0, 0.0);
+        rX(k,j,i) = (i < nRLoc) ? rY(k,j,i) : complex(0.0, 0.0);
       });
   }
 
@@ -473,6 +477,8 @@ void SelfGravityPolar2D::BackwardComponent(const IdefixArray3D<complex> &pencil,
   idfx::pushRegion("SelfGravityPolar2D::BackwardComponent");
   const int nz = data->np_int[KDIR];
   const int nPad = 2*nR;
+  const int nRLoc = nR;
+  const int kyLoc = kyLocal;
 
   fftR->Backward(pencil, pencil, 1.0/nPad);
   if(transposeWrap) {
@@ -480,18 +486,19 @@ void SelfGravityPolar2D::BackwardComponent(const IdefixArray3D<complex> &pencil,
     // wrapped spectral window (the slab layout, ready for the phi inverse)
     const IdefixArray3D<complex> rX = pencil;
     IdefixArray3D<complex> rXW = rhoXW;
-    idefix_for("SGP2D_WrapCopy", 0, nz, 0, kyLocal, 0, nR,
+    idefix_for("SGP2D_WrapCopy", 0, nz, 0, kyLoc, 0, nRLoc,
       KOKKOS_LAMBDA(int k, int j, int i) {
-        rXW(k,j,i) = rX(k,j,i+nR);
+        rXW(k,j,i) = rX(k,j,i+nRLoc);
       });
     transposeWrap->Forward(rhoXW, rhoYWrap);
   } else {
     // One rank: the wrapped window is the pencil's upper half
     const IdefixArray3D<complex> rX = pencil;
     IdefixArray3D<complex> rW = rhoYWrap;
-    idefix_for("SGP2D_WrapCopy", 0, nz, 0, nPhiH, 0, nR,
+    const int nPhiHLoc = nPhiH;
+    idefix_for("SGP2D_WrapCopy", 0, nz, 0, nPhiHLoc, 0, nRLoc,
       KOKKOS_LAMBDA(int k, int j, int i) {
-        rW(k,j,i) = rX(k,j,i+nR);
+        rW(k,j,i) = rX(k,j,i+nRLoc);
       });
   }
   fftPhiPadInv->Backward(rhoYWrap, forcePad, 1.0/nPhi);
